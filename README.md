@@ -15,7 +15,7 @@ Zero runtime dependencies · pure `node:*` APIs · compatible with Node/jiti and
 - **Survival-Hazard Fail-Fast Watchdog (`src/extensions/fail_fast_plugin.ts`)**
   - Decorates Pi's native `createLocalBashOperations` via streaming `onData` without reimplementing shell spawn, inheriting `shellPath` and `shellCommandPrefix` from `pi.getSettings()` (or explicit `FailFastPluginOptions`).
   - Combines a bounded 64-slot Φ-accrual silence detector with an online asymmetric pinball-loss Weibull wall hazard per command family (`<= 32` families), keeping active long builds alive while catching silent hangs.
-  - Emits non-blocking `ctx.ui.setStatus` notices in TUI/RPC modes, structured `exit_code: 124` timeout receipts on actual timeout/watchdog termination (leaving normal `exit 124` untouched by default) with rolling tail capture (`tail <= 2048 B` post-UTF-8-decode + disk spill pointer + truncation metadata), and patches/summarizes `codemode` script timeouts.
+  - Emits non-blocking `ctx.ui.setStatus` notices in TUI/RPC modes, structured `exit_code: 124` timeout receipts on actual timeout/watchdog termination (leaving normal `exit 124` untouched by default) with rolling tail capture (`tail <= 2048 B` post-UTF-8-decode + disk spill pointer + truncation metadata), and patches/summarizes `codemode` script timeouts (co-budgeted with body text within the active model window allowance; inline `completed_calls` previews stay compact while `calls_ptr` on disk preserves the lossless `details.calls` array).
 
 ## Install
 

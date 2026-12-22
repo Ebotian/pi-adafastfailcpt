@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Classify `codemode` errors by the authoritative final `Script error:\n<cause>` block (requiring `<cause>` to start with `Script timed out`) before falling back to standalone diagnostic lines, so ordinary script exceptions whose stdout quotes `"Script timed out"` are never mislabeled as timeouts (Audit5 S1).
+- Inspect `details.fullOutputPath` via bounded tail reading (`readTailTextIfReadable`) when host Pi `codemode` (`max_output_tokens`) truncates output before extension `tool_result` hooks run, preserving timeout detection and `timeout_note` recovery (Audit5 S2).
+- Measure actual minimal `CtxPtrRecord` header byte length for the active `spillDir`/`displayDir` in `admitMixedToolBlocks` and demote kept runs on header-fit retry, keeping mixed text+image blocks within budget across long directory paths (Audit5 S3).
+- Co-budget `codemode` body text and timeout summaries (`fitContentAndCodemodeSummary`) against the active model window's admission allowance (`ctx.bMax` / occupancy-adjusted cap, updating live on `model_select`), spilling unspilled body text as a lossless `CtxPtrRecord` when needed so small-window (`8k`) messages remain `<= 4,096 B` while large windows scale up to `<= 64 KiB` (Audit5 S4a).
+- Enforce explicit `maxBytes` strictly in `formatCodemodeSummary` even when `0` call entries and a long `calls_ptr` path exceed `maxBytes` (e.g. `maxBytes = 256`), unlinking unused spill files and falling back to compact valid JSON (Audit5 S4b).
+- Persist `details.calls` verbatim and losslessly in `calls_ptr` JSON files (`args`, `error`, unrounded `durationMs`, and all host fields intact) while keeping inline `completed_calls` previews compact (Audit5 S5).
+- Respect explicit boolean `false` overrides on `ctx-force-prune-thinking` via Pi's `setFlagValue` SDK even when `initialConfig.forcePruneThinking` was `true`, refreshing live flag values across turn hooks (Audit5 S6).
 - Detect `Script timed out` in spilled `codemode` outputs via `readSpillTextIfReadable`/`detectCodemodeTimeoutText` and hoist timeout lines in `DEFAULT_ERROR_LINE_RX` (Audit4 R1a).
 - Bound oversized `codemode` timeout summaries under `B_CAP` / `MAX_CODEMODE_SUMMARY_BYTES` by spilling full `details.calls` to a JSON pointer (`calls_ptr`) and binary-searching a head+tail subset (Audit4 R1b).
 - Share `estimateMessageTokens` between `ctx_snr_plugin` turn-end accounting and `epoch.ts` so new image `toolResult`s contribute `IMAGE_BLOCK_EST_TOK` to compaction triggering (Audit4 R2).

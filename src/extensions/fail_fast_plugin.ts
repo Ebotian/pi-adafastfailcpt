@@ -7,19 +7,22 @@ import os from "node:os";
 import path from "node:path";
 import {
 	B_CAP,
+	B_MIN,
+	clampUnit,
 	type HardCaps,
+	type ModelMetadataLike,
 	type RuntimeConfig,
 	type RuntimeConfigInput,
 	resolveRuntimeConfig,
+	sigmoid,
 } from "../core/config.ts";
 import {
 	type BashOperationsLike,
 	detectCodemodeTimeoutText,
 	extractCodemodeTimeoutMs,
-	formatCodemodeSummary,
+	fitContentAndCodemodeSummary,
 	guardCodemodeCall,
 	type LivenessEvent,
-	MAX_CODEMODE_SUMMARY_BYTES,
 	wrapBashOperations,
 } from "../engines/watchdog.ts";
 
@@ -31,6 +34,14 @@ export interface PiFailFastContextLike {
 	readonly cwd?: string;
 	readonly hasUI?: boolean;
 	readonly mode?: string;
+	readonly model?: ModelMetadataLike;
+	readonly getContextUsage?: () =>
+		| {
+				readonly tokens: number | null;
+				readonly contextWindow: number;
+				readonly percent: number | null;
+		  }
+		| undefined;
 	readonly sessionManager?: {
 		readonly getSessionId?: () => string | undefined;
 	};
@@ -174,9 +185,13 @@ export function emitLivenessNotice(
 
 const MAX_CODEMODE_TIMEOUT_ENTRIES = 256;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function handleCodemodeHooks(
 	pi: PiFailFastApiLike,
-	getConfig: () => RuntimeConfig,
+	getConfig: (modelOverride?: ModelMetadataLike) => RuntimeConfig,
 	timeoutMap?: Map<string, number>,
 	getContextMeta?: () => {
 		readonly sessionId?: string;
@@ -185,14 +200,14 @@ export function handleCodemodeHooks(
 ): void {
 	const codemodeTimeoutByCallId = timeoutMap ?? new Map<string, number>();
 
-	pi.on("tool_call", (event) => {
+	pi.on("tool_call", (event, ctx) => {
 		const ev = event as {
 			toolName?: string;
 			toolCallId?: string;
 			input?: Record<string, unknown>;
 		};
 		if (ev.toolName !== "codemode" || !ev.input) return undefined;
-		const maxMs = getConfig().hardCaps.maxCodemodeMs;
+		const maxMs = getConfig(ctx?.model).hardCaps.maxCodemodeMs;
 		if (typeof ev.input.code !== "string") {
 			return undefined;
 		}
@@ -218,7 +233,7 @@ export function handleCodemodeHooks(
 		return undefined;
 	});
 
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, ctx) => {
 		const ev = event as {
 			toolName?: string;
 			toolCallId?: string;
@@ -245,11 +260,32 @@ export function handleCodemodeHooks(
 			.filter((p) => p.type === "text" && typeof p.text === "string")
 			.map((p) => p.text ?? "")
 			.join("\n");
-		const cfg = getConfig();
+		const baseCfg = getConfig(ctx?.model);
+		const liveModel = ctx?.model ?? baseCfg.model;
+		const cfg =
+			liveModel && liveModel !== baseCfg.model
+				? resolveRuntimeConfig({
+						pressure: baseCfg.pressure,
+						strictness: baseCfg.strictness,
+						model: liveModel,
+						hardCaps: baseCfg.hardCaps,
+						...(baseCfg.spillDir ? { spillDir: baseCfg.spillDir } : {}),
+						...(baseCfg.displaySpillDir
+							? { displaySpillDir: baseCfg.displaySpillDir }
+							: {}),
+						extraAnchorPatterns: baseCfg.extraAnchorPatterns,
+						forcePruneThinking: baseCfg.forcePruneThinking,
+					})
+				: baseCfg;
 		const maxMs = cfg.hardCaps.maxCodemodeMs;
+		const fullOutputPath =
+			isPlainObject(ev.details) && typeof ev.details.fullOutputPath === "string"
+				? ev.details.fullOutputPath
+				: undefined;
 		const detection = detectCodemodeTimeoutText(combined, {
 			...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 			...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
+			...(fullOutputPath ? { fullOutputPath } : {}),
 		});
 		if (!detection.timedOut) return undefined;
 
@@ -265,43 +301,54 @@ export function handleCodemodeHooks(
 		const effectiveTimeoutMs =
 			recordedMs ?? fromInput ?? detection.timeoutMs ?? maxMs;
 		const meta = getContextMeta?.();
-		const existingTextBytes = ev.content.reduce(
-			(s, p) =>
-				s +
-				(p.type === "text" && typeof p.text === "string"
-					? Buffer.byteLength(p.text, "utf8")
-					: 0),
-			0,
-		);
-		const sepBytes = ev.content.length;
-		const summaryMaxBytes = Math.max(
-			256,
-			Math.min(
-				MAX_CODEMODE_SUMMARY_BYTES,
-				B_CAP - existingTextBytes - sepBytes,
-			),
-		);
-		const summary = formatCodemodeSummary(ev.details, effectiveTimeoutMs, {
-			maxBytes: summaryMaxBytes,
+
+		const usage = ctx?.getContextUsage?.();
+		const usageTok = usage?.tokens;
+		let windowBudgetBytes = cfg.ctx.bMax;
+		if (
+			typeof usageTok === "number" &&
+			Number.isFinite(usageTok) &&
+			usageTok > 0 &&
+			cfg.ctx.contextWindow > 0
+		) {
+			const u = clampUnit(usageTok / cfg.ctx.contextWindow);
+			const occFactor = sigmoid(
+				(cfg.ctx.u0 - u) / Math.max(0.01, cfg.ctx.tauU),
+			);
+			windowBudgetBytes = Math.round(
+				Math.min(
+					B_CAP,
+					Math.max(B_MIN, B_MIN + (cfg.ctx.bMax - B_MIN) * occFactor),
+				),
+			);
+		}
+
+		const fitted = fitContentAndCodemodeSummary({
+			content: ev.content,
+			details: ev.details,
+			...(effectiveTimeoutMs !== undefined
+				? { scriptTimeoutMs: effectiveTimeoutMs }
+				: {}),
+			windowBudgetBytes,
 			...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 			...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
 			...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
 			...(meta?.turnIndex !== undefined ? { turnIndex: meta.turnIndex } : {}),
 			...(ev.toolCallId ? { callId: ev.toolCallId } : {}),
+			...(inputCode ? { cmdSig: inputCode.slice(0, 120) } : {}),
 			...(detection.fromSpill ? { includeTimeoutNote: true } : {}),
 		});
-		if (!summary) return undefined;
+		if (!fitted) return undefined;
 
-		const nextContent = [...ev.content, { type: "text", text: summary }];
 		const nextStructured =
 			ev.structuredContent && typeof ev.structuredContent.output === "string"
 				? {
 						...ev.structuredContent,
-						output: `${ev.structuredContent.output}\n${summary}`,
+						output: `${fitted.bodyText}\n${fitted.summary}`,
 					}
 				: ev.structuredContent;
 		return {
-			content: nextContent,
+			content: fitted.content,
 			...(ev.details !== undefined ? { details: ev.details } : {}),
 			...(nextStructured !== undefined
 				? { structuredContent: nextStructured }
@@ -338,15 +385,29 @@ export async function failFastPlugin(
 }> {
 	registerFailFastFlags(pi, opts);
 
-	const readConfig = (): RuntimeConfig => {
+	let currentTurnIndex = 0;
+	let activeCtx: PiFailFastContextLike | undefined;
+	let activeModel: ModelMetadataLike | undefined = opts.model;
+	let activeSessionId = `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
+
+	const readConfig = (modelOverride?: ModelMetadataLike): RuntimeConfig => {
 		const strictness = parseStrictnessFlag(
 			pi.getFlag("ff-strictness"),
 			opts.strictness ?? 0.3,
+		);
+		const pressure = parseStrictnessFlag(
+			pi.getFlag("ctx-pressure"),
+			opts.pressure ?? 0.5,
 		);
 		const flagBashSec = parsePositiveNumberFlag(pi.getFlag("ff-max-bash-sec"));
 		const flagCodemodeMs = parsePositiveNumberFlag(
 			pi.getFlag("ff-max-codemode-ms"),
 		);
+		const flagSpill = pi.getFlag("ctx-spill-dir");
+		const spillDir =
+			(typeof flagSpill === "string" && flagSpill.trim()) ||
+			opts.spillDir ||
+			path.join(os.tmpdir(), "pi-adafastfailcpt");
 		const hardCaps: HardCaps = {
 			...opts.hardCaps,
 			...(flagBashSec !== undefined ? { maxBashSec: flagBashSec } : {}),
@@ -354,17 +415,16 @@ export async function failFastPlugin(
 				? { maxCodemodeMs: flagCodemodeMs }
 				: {}),
 		};
+		const resolvedModel = modelOverride ?? activeCtx?.model ?? activeModel;
 		return resolveRuntimeConfig({
 			...opts,
+			pressure,
 			strictness,
 			hardCaps,
-			spillDir: opts.spillDir ?? path.join(os.tmpdir(), "pi-adafastfailcpt"),
+			spillDir,
+			...(resolvedModel ? { model: resolvedModel } : {}),
 		});
 	};
-
-	let currentTurnIndex = 0;
-	let activeCtx: PiFailFastContextLike | undefined;
-	let activeSessionId = `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
 
 	const updateSessionId = (ctx: PiFailFastContextLike | undefined): void => {
 		const raw = ctx?.sessionManager?.getSessionId?.();
@@ -403,10 +463,11 @@ export async function failFastPlugin(
 	pi.on("session_start", (_event, ctx) => {
 		currentTurnIndex = 0;
 		activeCtx = ctx;
+		activeModel = ctx?.model ?? opts.model;
 		updateSessionId(ctx);
 		codemodeTimeoutByCallId.clear();
 		emitLivenessNotice(ctx, STATUS_KEY, null);
-		const cfg = readConfig();
+		const cfg = readConfig(activeModel);
 		pi.appendEntry?.("pi-adafastfailcpt:ff-state", {
 			reason: "session_start",
 			strictness: cfg.strictness,
@@ -414,10 +475,17 @@ export async function failFastPlugin(
 		});
 	});
 
+	pi.on("model_select", (event, ctx) => {
+		const ev = event as { model?: ModelMetadataLike };
+		activeCtx = ctx ?? activeCtx;
+		activeModel = ev.model ?? ctx?.model ?? activeModel;
+	});
+
 	pi.on("turn_start", (event, ctx) => {
 		const ev = event as { turnIndex?: number };
 		currentTurnIndex = ev.turnIndex ?? currentTurnIndex;
 		activeCtx = ctx;
+		activeModel = ctx?.model ?? activeModel;
 		updateSessionId(ctx);
 	});
 
@@ -494,7 +562,7 @@ export async function failFastPlugin(
 	}
 
 	return {
-		getConfig: readConfig,
+		getConfig: () => readConfig(),
 		bashWrapped,
 	};
 }

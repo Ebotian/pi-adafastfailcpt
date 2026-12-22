@@ -3,12 +3,17 @@
 // Module deps: mod.spill, mod.hazard ONLY (NO import from mod.config or mod.entropy!).
 
 import { randomBytes } from "node:crypto";
+import { deflateSync } from "node:zlib";
 import {
 	atomicSpillBytes,
+	buildCtxPtrRecord,
 	CTX_PTR_MARKER,
 	type CtxPtrRecord,
+	fitCtxPtrHeader,
 	getDefaultSpillDir,
 	readSpillTextIfReadable,
+	readTailTextIfReadable,
+	removeSpillFile,
 	resolveSpillPaths,
 } from "../core/spill.ts";
 import {
@@ -309,11 +314,57 @@ export function formatTimeoutReceipt(opts: {
 	};
 }
 
+function truncateUtf8PrefixLocal(buf: Buffer, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	if (buf.length <= maxBytes) return buf.toString("utf8");
+	let end = maxBytes;
+	while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+		end -= 1;
+	}
+	return buf.subarray(0, end).toString("utf8");
+}
+
+function truncateUtf8SuffixLocal(buf: Buffer, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	if (buf.length <= maxBytes) return buf.toString("utf8");
+	let start = buf.length - maxBytes;
+	while (start < buf.length && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+		start += 1;
+	}
+	return buf.subarray(start).toString("utf8");
+}
+
+function sliceUtf8HeadTailLocal(
+	text: string,
+	maxBytes: number,
+	separator = "\n...\n",
+	headFraction = 0.55,
+): string {
+	if (maxBytes <= 0) return "";
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) return text;
+	const sepBuf = Buffer.from(separator, "utf8");
+	if (sepBuf.length >= maxBytes) {
+		return truncateUtf8PrefixLocal(buf, maxBytes);
+	}
+	const avail = maxBytes - sepBuf.length;
+	const headBudget = Math.floor(avail * headFraction);
+	const tailBudget = avail - headBudget;
+	const head = truncateUtf8PrefixLocal(buf, headBudget);
+	const tail = truncateUtf8SuffixLocal(buf, tailBudget);
+	const combined = `${head}${separator}${tail}`;
+	if (Buffer.byteLength(combined, "utf8") <= maxBytes) {
+		return combined;
+	}
+	return truncateUtf8PrefixLocal(Buffer.from(combined, "utf8"), maxBytes);
+}
+
 export function detectCodemodeTimeoutText(
 	combinedText: string,
 	opts?: {
 		readonly spillDir?: string;
 		readonly displayDir?: string;
+		readonly fullOutputPath?: string;
 	},
 ): {
 	readonly timedOut: boolean;
@@ -321,19 +372,83 @@ export function detectCodemodeTimeoutText(
 	readonly fromSpill: boolean;
 } {
 	const extractMs = (text: string): number | undefined => {
-		const m = /Script timed out after (\d+)\s*ms/i.exec(text);
+		const m =
+			/(?:Script|Execution) timed out(?::[^\n]*?)?\s+after (\d+)\s*ms/i.exec(
+				text,
+			);
 		if (!m?.[1]) return undefined;
 		const n = Number(m[1]);
 		return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined;
 	};
-	if (combinedText.includes("Script timed out")) {
-		const timeoutMs = extractMs(combinedText);
+
+	const classifyAuthoritativeError = (
+		text: string,
+	): {
+		readonly decided: boolean;
+		readonly timedOut: boolean;
+		readonly timeoutMs?: number;
+	} => {
+		let lastCause: string | undefined;
+		const rx = /(?:^|\n)Script error:\n([^\n]+)/g;
+		for (const match of text.matchAll(rx)) {
+			if (match[1] !== undefined) {
+				lastCause = match[1].trim();
+			}
+		}
+		if (lastCause === undefined) {
+			return { decided: false, timedOut: false };
+		}
+		if (/^Script timed out(?::|\b)/i.test(lastCause)) {
+			const timeoutMs = extractMs(lastCause) ?? extractMs(text);
+			return {
+				decided: true,
+				timedOut: true,
+				...(timeoutMs !== undefined ? { timeoutMs } : {}),
+			};
+		}
+		return { decided: true, timedOut: false };
+	};
+
+	const matchStandaloneTimeoutLine = (
+		text: string,
+	): { readonly matched: boolean; readonly timeoutMs?: number } => {
+		const m = /(?:^|\n)(Script timed out(?::|\b)[^\n]*)/.exec(text);
+		if (!m?.[1]) return { matched: false };
+		const timeoutMs = extractMs(m[1]) ?? extractMs(text);
 		return {
-			timedOut: true,
+			matched: true,
 			...(timeoutMs !== undefined ? { timeoutMs } : {}),
-			fromSpill: false,
 		};
+	};
+
+	const visibleInline = combinedText.includes("Script timed out");
+
+	if (opts?.fullOutputPath) {
+		const fullTail = readTailTextIfReadable(opts.fullOutputPath, 65_536);
+		if (fullTail !== null) {
+			const classified = classifyAuthoritativeError(fullTail);
+			if (classified.decided) {
+				return {
+					timedOut: classified.timedOut,
+					...(classified.timeoutMs !== undefined
+						? { timeoutMs: classified.timeoutMs }
+						: {}),
+					fromSpill: classified.timedOut && !visibleInline,
+				};
+			}
+			const standalone = matchStandaloneTimeoutLine(fullTail);
+			if (standalone.matched) {
+				return {
+					timedOut: true,
+					...(standalone.timeoutMs !== undefined
+						? { timeoutMs: standalone.timeoutMs }
+						: {}),
+					fromSpill: !visibleInline,
+				};
+			}
+		}
 	}
+
 	const firstLine = combinedText.split("\n", 1)[0] ?? "";
 	if (firstLine.includes(CTX_PTR_MARKER)) {
 		try {
@@ -343,19 +458,56 @@ export function detectCodemodeTimeoutText(
 					parsed as unknown as CtxPtrRecord,
 					opts,
 				);
-				if (spilled?.includes("Script timed out")) {
-					const timeoutMs = extractMs(spilled);
-					return {
-						timedOut: true,
-						...(timeoutMs !== undefined ? { timeoutMs } : {}),
-						fromSpill: true,
-					};
+				if (spilled !== null) {
+					const classified = classifyAuthoritativeError(spilled);
+					if (classified.decided) {
+						return {
+							timedOut: classified.timedOut,
+							...(classified.timeoutMs !== undefined
+								? { timeoutMs: classified.timeoutMs }
+								: {}),
+							fromSpill: classified.timedOut && !visibleInline,
+						};
+					}
+					const standalone = matchStandaloneTimeoutLine(spilled);
+					if (standalone.matched) {
+						return {
+							timedOut: true,
+							...(standalone.timeoutMs !== undefined
+								? { timeoutMs: standalone.timeoutMs }
+								: {}),
+							fromSpill: !visibleInline,
+						};
+					}
 				}
 			}
 		} catch {
 			// Ignore malformed JSON header.
 		}
 	}
+
+	const inlineClassified = classifyAuthoritativeError(combinedText);
+	if (inlineClassified.decided) {
+		return {
+			timedOut: inlineClassified.timedOut,
+			...(inlineClassified.timeoutMs !== undefined
+				? { timeoutMs: inlineClassified.timeoutMs }
+				: {}),
+			fromSpill: false,
+		};
+	}
+
+	const inlineStandalone = matchStandaloneTimeoutLine(combinedText);
+	if (inlineStandalone.matched) {
+		return {
+			timedOut: true,
+			...(inlineStandalone.timeoutMs !== undefined
+				? { timeoutMs: inlineStandalone.timeoutMs }
+				: {}),
+			fromSpill: false,
+		};
+	}
+
 	return { timedOut: false, fromSpill: false };
 }
 
@@ -369,11 +521,12 @@ export interface CodemodeSummaryOptions {
 	readonly includeTimeoutNote?: boolean;
 }
 
-export function formatCodemodeSummary(
-	details: unknown,
-	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
-	opts?: CodemodeSummaryOptions,
-): string | null {
+function buildCompactCallList(details: unknown): Array<{
+	id: string;
+	name: string;
+	status: string;
+	durationMs?: number;
+}> | null {
 	if (!isPlainRecord(details) || !Array.isArray(details.calls)) {
 		return null;
 	}
@@ -399,7 +552,38 @@ export function formatCodemodeSummary(
 			...(durationMs !== undefined ? { durationMs } : {}),
 		});
 	}
-	if (completed.length === 0) return null;
+	return completed.length > 0 ? completed : null;
+}
+
+function measureInlineCodemodeSummary(
+	details: unknown,
+	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	includeTimeoutNote?: boolean,
+): string | null {
+	const completed = buildCompactCallList(details);
+	if (!completed) return null;
+	const timeoutVal = Math.max(1, Math.trunc(scriptTimeoutMs));
+	return JSON.stringify({
+		domain: "program",
+		timed_out: true,
+		script_timeout_ms: timeoutVal,
+		...(includeTimeoutNote ? { timeout_note: "Script timed out" } : {}),
+		completed_calls: completed,
+	});
+}
+
+function formatCodemodeSummaryInternal(
+	details: unknown,
+	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	opts?: CodemodeSummaryOptions,
+): {
+	readonly summary: string;
+	readonly writtenCallsHostPath: string | null;
+} | null {
+	const completed = buildCompactCallList(details);
+	if (!completed || !isPlainRecord(details) || !Array.isArray(details.calls)) {
+		return null;
+	}
 
 	const timeoutVal = Math.max(1, Math.trunc(scriptTimeoutMs));
 	const basePayload = {
@@ -419,12 +603,13 @@ export function formatCodemodeSummary(
 			? Math.trunc(opts.maxBytes)
 			: MAX_CODEMODE_SUMMARY_BYTES;
 	if (Buffer.byteLength(fullJson, "utf8") <= maxBytes) {
-		return fullJson;
+		return { summary: fullJson, writtenCallsHostPath: null };
 	}
 
 	let callsPtr: string | null = null;
+	let callsHostPath: string | null = null;
 	const effectiveSpillDir = opts?.spillDir?.trim() || getDefaultSpillDir();
-	const rawCallsBuf = Buffer.from(JSON.stringify(completed), "utf8");
+	const rawCallsBuf = Buffer.from(JSON.stringify(details.calls), "utf8");
 	const baseCallId = `${opts?.callId ?? `codemode_${Date.now()}`}_calls`;
 	for (let attempt = 0; attempt < 4; attempt += 1) {
 		const suffix = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
@@ -441,15 +626,17 @@ export function formatCodemodeSummary(
 		try {
 			atomicSpillBytes(paths.hostPath, rawCallsBuf, { exclusive: true });
 			callsPtr = paths.displayPtr;
+			callsHostPath = paths.hostPath;
 			break;
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException)?.code;
 			callsPtr = null;
+			callsHostPath = null;
 			if (code !== "EEXIST") break;
 		}
 	}
 
-	const buildBounded = (k: number): string => {
+	const buildBounded = (k: number, ptrValue: string | null): string => {
 		const headCount = Math.ceil(k / 2);
 		const tailCount = k - headCount;
 		const subset =
@@ -462,17 +649,49 @@ export function formatCodemodeSummary(
 			...basePayload,
 			total_calls: completed.length,
 			omitted_calls: completed.length - subset.length,
-			...(callsPtr ? { calls_ptr: callsPtr } : {}),
+			...(ptrValue ? { calls_ptr: ptrValue } : {}),
 			completed_calls: subset,
 		});
 	};
 
+	const zeroWithPtr = buildBounded(0, callsPtr);
+	if (Buffer.byteLength(zeroWithPtr, "utf8") > maxBytes) {
+		if (callsHostPath) {
+			removeSpillFile(callsHostPath);
+			callsHostPath = null;
+		}
+		callsPtr = null;
+		const fallbacks = [
+			buildBounded(0, null),
+			JSON.stringify({
+				domain: "program",
+				timed_out: true,
+				script_timeout_ms: timeoutVal,
+				total_calls: completed.length,
+				omitted_calls: completed.length,
+				completed_calls: [],
+			}),
+			JSON.stringify({
+				domain: "program",
+				timed_out: true,
+				script_timeout_ms: timeoutVal,
+				completed_calls: [],
+			}),
+		];
+		for (const candidate of fallbacks) {
+			if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+				return { summary: candidate, writtenCallsHostPath: null };
+			}
+		}
+		return null;
+	}
+
 	let lo = 0;
 	let hi = completed.length;
-	let best = buildBounded(0);
+	let best = zeroWithPtr;
 	while (lo <= hi) {
 		const mid = Math.floor((lo + hi) / 2);
-		const candidate = buildBounded(mid);
+		const candidate = buildBounded(mid, callsPtr);
 		if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
 			best = candidate;
 			lo = mid + 1;
@@ -480,7 +699,306 @@ export function formatCodemodeSummary(
 			hi = mid - 1;
 		}
 	}
-	return best;
+	return { summary: best, writtenCallsHostPath: callsHostPath };
+}
+
+export function formatCodemodeSummary(
+	details: unknown,
+	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	opts?: CodemodeSummaryOptions,
+): string | null {
+	return (
+		formatCodemodeSummaryInternal(details, scriptTimeoutMs, opts)?.summary ??
+		null
+	);
+}
+
+const SLICE_SEP_LOCAL = "\n---slice---\n";
+
+export interface ContentBlockForSummaryLike {
+	readonly type: string;
+	readonly text?: string;
+	readonly [key: string]: unknown;
+}
+
+function replaceTextBlocksPreservingOrder(
+	original: readonly ContentBlockForSummaryLike[],
+	nextBody: string,
+	summary: string,
+): Record<string, unknown>[] {
+	const out: Record<string, unknown>[] = [];
+	let placedBody = false;
+	for (const part of original) {
+		if (part.type === "text" && typeof part.text === "string") {
+			if (!placedBody) {
+				out.push({ type: "text", text: nextBody });
+				placedBody = true;
+			}
+		} else {
+			out.push({ ...part });
+		}
+	}
+	out.push({ type: "text", text: summary });
+	return out;
+}
+
+export function fitContentAndCodemodeSummary(opts: {
+	readonly content: readonly ContentBlockForSummaryLike[];
+	readonly details: unknown;
+	readonly scriptTimeoutMs?: number;
+	readonly windowBudgetBytes: number;
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly turnIndex?: number;
+	readonly callId?: string;
+	readonly cmdSig?: string;
+	readonly includeTimeoutNote?: boolean;
+}): {
+	readonly content: readonly Record<string, unknown>[];
+	readonly summary: string;
+	readonly bodyText: string;
+} | null {
+	const windowCap = Math.max(256, Math.trunc(opts.windowBudgetBytes));
+	const textParts: string[] = [];
+	for (const part of opts.content) {
+		if (part.type === "text" && typeof part.text === "string") {
+			textParts.push(part.text);
+		}
+	}
+	const joinedExisting = textParts.join("\n");
+	const existingTextBytes = Buffer.byteLength(joinedExisting, "utf8");
+	const joinSepBytes = Math.max(1, textParts.length);
+	const freeBytes = windowCap - existingTextBytes - joinSepBytes;
+
+	const summaryBaseOpts: CodemodeSummaryOptions = {
+		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+		...(opts.turnIndex !== undefined ? { turnIndex: opts.turnIndex } : {}),
+		...(opts.callId ? { callId: opts.callId } : {}),
+		...(opts.includeTimeoutNote ? { includeTimeoutNote: true } : {}),
+	};
+
+	// Zero-I/O check: if the complete unspilled summary fits inside freeBytes, append directly.
+	if (freeBytes >= 82) {
+		const inlineFull = measureInlineCodemodeSummary(
+			opts.details,
+			opts.scriptTimeoutMs,
+			opts.includeTimeoutNote,
+		);
+		if (
+			inlineFull !== null &&
+			Buffer.byteLength(inlineFull, "utf8") <=
+				Math.min(MAX_CODEMODE_SUMMARY_BYTES, freeBytes)
+		) {
+			return {
+				content: [
+					...opts.content.map((p) => ({ ...p })),
+					{ type: "text", text: inlineFull },
+				],
+				summary: inlineFull,
+				bodyText: joinedExisting,
+			};
+		}
+	}
+
+	const targetReserve = Math.min(
+		MAX_CODEMODE_SUMMARY_BYTES,
+		Math.min(2_048, Math.max(384, Math.floor(windowCap * 0.35))),
+	);
+
+	// Fast path: existing text leaves ample room for a bounded summary without shrinking body.
+	if (freeBytes >= targetReserve) {
+		const summaryMax = Math.min(MAX_CODEMODE_SUMMARY_BYTES, freeBytes);
+		const builtSummary = formatCodemodeSummaryInternal(
+			opts.details,
+			opts.scriptTimeoutMs,
+			{
+				...summaryBaseOpts,
+				maxBytes: summaryMax,
+			},
+		);
+		if (!builtSummary) return null;
+		return {
+			content: [
+				...opts.content.map((p) => ({ ...p })),
+				{ type: "text", text: builtSummary.summary },
+			],
+			summary: builtSummary.summary,
+			bodyText: joinedExisting,
+		};
+	}
+
+	// Co-budget path: build bounded summary first, then shrink/spill body text into remaining windowCap.
+	const summaryMax = Math.min(
+		MAX_CODEMODE_SUMMARY_BYTES,
+		targetReserve,
+		Math.max(128, Math.floor(windowCap * 0.5)),
+	);
+	const builtSummary = formatCodemodeSummaryInternal(
+		opts.details,
+		opts.scriptTimeoutMs,
+		{
+			...summaryBaseOpts,
+			maxBytes: summaryMax,
+		},
+	);
+	if (!builtSummary) return null;
+	const { summary, writtenCallsHostPath } = builtSummary;
+
+	const summaryBytes = Buffer.byteLength(summary, "utf8");
+	const bodyBudget = windowCap - summaryBytes - 1;
+	if (bodyBudget <= 0) {
+		removeSpillFile(writtenCallsHostPath);
+		return null;
+	}
+	if (existingTextBytes <= bodyBudget && textParts.length <= 1) {
+		return {
+			content: [
+				...opts.content.map((p) => ({ ...p })),
+				{ type: "text", text: summary },
+			],
+			summary,
+			bodyText: joinedExisting,
+		};
+	}
+
+	const sepLen = Buffer.byteLength(SLICE_SEP_LOCAL, "utf8");
+	const firstLine = joinedExisting.split("\n", 1)[0] ?? "";
+
+	// Case 1: Body was already spilled to disk as a CtxPtrRecord by ctx_snr_plugin;
+	// keep the lossless pointer intact and trim only the inline slice digest.
+	if (textParts.length === 1 && firstLine.includes(CTX_PTR_MARKER)) {
+		try {
+			const parsed: unknown = JSON.parse(firstLine);
+			if (isPlainRecord(parsed) && typeof parsed.ptr === "string") {
+				const rec = parsed as unknown as CtxPtrRecord;
+				const fitted =
+					fitCtxPtrHeader(rec, Math.max(256, bodyBudget - sepLen - 64)) ??
+					fitCtxPtrHeader(rec, bodyBudget);
+				if (fitted) {
+					const headerBytes = Buffer.byteLength(fitted.headerLine, "utf8");
+					const rem = bodyBudget - headerBytes - sepLen;
+					const afterFirst = joinedExisting.slice(firstLine.length);
+					const sliceBody = afterFirst.startsWith(SLICE_SEP_LOCAL)
+						? afterFirst.slice(SLICE_SEP_LOCAL.length)
+						: afterFirst.replace(/^\n/, "");
+					const nextBody =
+						rem <= 0
+							? fitted.headerLine
+							: `${fitted.headerLine}${SLICE_SEP_LOCAL}${sliceUtf8HeadTailLocal(sliceBody, rem, "\n...\n", 0.55)}`;
+					return {
+						content: replaceTextBlocksPreservingOrder(
+							opts.content,
+							nextBody,
+							summary,
+						),
+						summary,
+						bodyText: nextBody,
+					};
+				}
+			}
+		} catch {
+			// Fall through to fresh spill below.
+		}
+	}
+
+	// Case 2: Body was not yet spilled (e.g. 4,088 B <= 4,096 B before summary was added);
+	// persist full raw body to disk as a valid CtxPtrRecord before trimming inline text.
+	const rawBuf = Buffer.from(joinedExisting, "utf8");
+	const gzRatio =
+		rawBuf.length === 0
+			? 1
+			: Number(
+					Math.min(
+						1,
+						Math.max(
+							0.0001,
+							deflateSync(rawBuf, { level: 6 }).length / rawBuf.length,
+						),
+					).toFixed(4),
+				);
+	const nonEmptyLines = joinedExisting
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter((l) => l.length > 0);
+	const uniqRatio =
+		nonEmptyLines.length === 0
+			? 1
+			: Number((new Set(nonEmptyLines).size / nonEmptyLines.length).toFixed(4));
+	const entropy = Number(
+		Math.min(1, Math.max(0.05, gzRatio ** 0.6 * uniqRatio ** 0.4)).toFixed(4),
+	);
+	const effectiveSpillDir = opts.spillDir?.trim() || getDefaultSpillDir();
+	const built = buildCtxPtrRecord({
+		rawData: rawBuf,
+		turnIndex: opts.turnIndex ?? 0,
+		callId: `${opts.callId ?? "codemode"}_body`,
+		spillDir: effectiveSpillDir,
+		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+		estTok: Math.ceil(joinedExisting.length * 0.42),
+		gzRatio,
+		uniqLineRatio: uniqRatio,
+		entropy,
+		exitCode: 1,
+		...(opts.cmdSig ? { cmdSig: opts.cmdSig } : {}),
+		anchors: [],
+	});
+	if (built.status === "failed") {
+		removeSpillFile(writtenCallsHostPath);
+		// Fail closed: never discard unspilled tool text if disk persistence failed.
+		if (freeBytes >= 82) {
+			const tinySummary = formatCodemodeSummary(
+				opts.details,
+				opts.scriptTimeoutMs,
+				{
+					...summaryBaseOpts,
+					maxBytes: freeBytes,
+				},
+			);
+			if (tinySummary) {
+				return {
+					content: [
+						...opts.content.map((p) => ({ ...p })),
+						{ type: "text", text: tinySummary },
+					],
+					summary: tinySummary,
+					bodyText: joinedExisting,
+				};
+			}
+		}
+		return null;
+	}
+
+	const fitted =
+		fitCtxPtrHeader(built.record, Math.max(256, bodyBudget - sepLen - 64)) ??
+		fitCtxPtrHeader(built.record, bodyBudget);
+	if (!fitted) {
+		removeSpillFile(built.writtenHostPath);
+		removeSpillFile(writtenCallsHostPath);
+		return null;
+	}
+	const headerBytes = Buffer.byteLength(fitted.headerLine, "utf8");
+	const rem = bodyBudget - headerBytes - sepLen;
+	const omitBanner = `\n...[spilled ${rawBuf.length}B -> ${fitted.record.ptr}]...\n`;
+	let digest =
+		rem <= 0
+			? ""
+			: sliceUtf8HeadTailLocal(joinedExisting, rem, omitBanner, 0.45);
+	if (rem > 0 && Buffer.byteLength(digest, "utf8") > rem) {
+		digest = sliceUtf8HeadTailLocal(digest, rem, "\n...\n", 0.45);
+	}
+	const nextBody =
+		rem <= 0
+			? fitted.headerLine
+			: `${fitted.headerLine}${SLICE_SEP_LOCAL}${digest}`;
+	return {
+		content: replaceTextBlocksPreservingOrder(opts.content, nextBody, summary),
+		summary,
+		bodyText: nextBody,
+	};
 }
 
 export function stepWatchdogTick(ctx: {
@@ -735,19 +1253,29 @@ export function guardCodemodeCall(opts?: { readonly maxTimeoutMs?: number }): {
 			summaryOpts?: CodemodeSummaryOptions,
 		) => {
 			if (!isError) return null;
+			const fullOutputPath =
+				isPlainRecord(details) && typeof details.fullOutputPath === "string"
+					? details.fullOutputPath
+					: undefined;
 			const detection = detectCodemodeTimeoutText(combinedText, {
 				...(summaryOpts?.spillDir ? { spillDir: summaryOpts.spillDir } : {}),
 				...(summaryOpts?.displayDir
 					? { displayDir: summaryOpts.displayDir }
 					: {}),
+				...(fullOutputPath ? { fullOutputPath } : {}),
 			});
 			if (!detection.timedOut) return null;
-			return formatCodemodeSummary(details, maxTimeoutMs, {
-				...summaryOpts,
-				...(detection.fromSpill && summaryOpts?.includeTimeoutNote === undefined
-					? { includeTimeoutNote: true }
-					: {}),
-			});
+			return formatCodemodeSummary(
+				details,
+				detection.timeoutMs ?? maxTimeoutMs,
+				{
+					...summaryOpts,
+					...(detection.fromSpill &&
+					summaryOpts?.includeTimeoutNote === undefined
+						? { includeTimeoutNote: true }
+						: {}),
+				},
+			);
 		},
 	};
 }

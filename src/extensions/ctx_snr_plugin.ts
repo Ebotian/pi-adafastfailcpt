@@ -36,11 +36,13 @@ export interface PiExtensionContextLike {
 	readonly sessionManager?: {
 		readonly getSessionId?: () => string | undefined;
 	};
-	readonly getContextUsage?: () => {
-		readonly tokens: number | null;
-		readonly contextWindow: number;
-		readonly percent: number | null;
-	};
+	readonly getContextUsage?: () =>
+		| {
+				readonly tokens: number | null;
+				readonly contextWindow: number;
+				readonly percent: number | null;
+		  }
+		| undefined;
 }
 
 export interface PiToolResultEventLike {
@@ -491,7 +493,11 @@ export function ctxSnrPlugin(
 			pi.getFlag("ctx-pressure"),
 			fallback?.pressure ?? 0.5,
 		);
-		const flagForce = pi.getFlag("ctx-force-prune-thinking") === true;
+		const rawForce = pi.getFlag("ctx-force-prune-thinking");
+		const forcePruneThinking =
+			typeof rawForce === "boolean"
+				? rawForce
+				: fallback?.forcePruneThinking === true;
 		const flagSpill = pi.getFlag("ctx-spill-dir");
 		const spillDir =
 			(typeof flagSpill === "string" && flagSpill.trim()) ||
@@ -500,7 +506,7 @@ export function ctxSnrPlugin(
 		return resolveRuntimeConfig({
 			...fallback,
 			pressure: flagPressure,
-			forcePruneThinking: flagForce || fallback?.forcePruneThinking === true,
+			forcePruneThinking,
 			...(spillDir ? { spillDir } : {}),
 			...(model ? { model } : {}),
 		});
@@ -560,24 +566,35 @@ export function ctxSnrPlugin(
 		persistState("session_start");
 	});
 
-	pi.on("model_select", (event, ctx) => {
-		const ev = event as { model?: ModelMetadataLike };
-		const nextModel = ev.model ?? readModelContext(ctx, state.currentModel);
+	const refreshLiveFlags = (modelOverride?: ModelMetadataLike): void => {
+		const nextModel = modelOverride ?? state.currentModel;
 		state.currentModel = nextModel;
-		state.telemetryBaselineValid = false;
-		state.pendingDeltaChars = 0;
-		state.accChars = 0;
 		state.config = buildConfig(nextModel, {
 			...initialConfig,
-			pressure: state.config.pressure,
+			pressure: initialConfig?.pressure ?? state.config.pressure,
 			hardCaps: state.config.hardCaps,
-			...(state.config.spillDir ? { spillDir: state.config.spillDir } : {}),
+			...(initialConfig?.spillDir
+				? { spillDir: initialConfig.spillDir }
+				: state.config.spillDir
+					? { spillDir: state.config.spillDir }
+					: {}),
 			...(state.config.displaySpillDir
 				? { displaySpillDir: state.config.displaySpillDir }
 				: {}),
 			extraAnchorPatterns: state.config.extraAnchorPatterns,
-			forcePruneThinking: state.config.forcePruneThinking,
+			...(initialConfig?.forcePruneThinking !== undefined
+				? { forcePruneThinking: initialConfig.forcePruneThinking }
+				: {}),
 		});
+	};
+
+	pi.on("model_select", (event, ctx) => {
+		const ev = event as { model?: ModelMetadataLike };
+		const nextModel = ev.model ?? readModelContext(ctx, state.currentModel);
+		state.telemetryBaselineValid = false;
+		state.pendingDeltaChars = 0;
+		state.accChars = 0;
+		refreshLiveFlags(nextModel);
 		persistState("model_select");
 	});
 
@@ -597,10 +614,11 @@ export function ctxSnrPlugin(
 		return undefined;
 	});
 
-	pi.on("turn_start", (event) => {
+	pi.on("turn_start", (event, ctx) => {
 		const ev = event as { turnIndex?: number };
 		state.turnIndex = ev.turnIndex ?? state.turnIndex;
 		state.inTurn = true;
+		refreshLiveFlags(readModelContext(ctx, state.currentModel));
 	});
 
 	pi.on("tool_call", (event) => {
@@ -635,13 +653,15 @@ export function ctxSnrPlugin(
 		return undefined;
 	});
 
-	pi.on("tool_result", (event, ctx) =>
-		handleToolResult(event as PiToolResultEventLike, ctx, state),
-	);
+	pi.on("tool_result", (event, ctx) => {
+		refreshLiveFlags(readModelContext(ctx, state.currentModel));
+		return handleToolResult(event as PiToolResultEventLike, ctx, state);
+	});
 
-	pi.on("turn_end", (event, ctx) =>
-		handleTurnEnd(event as PiTurnEndEventLike, ctx, state),
-	);
+	pi.on("turn_end", (event, ctx) => {
+		refreshLiveFlags(readModelContext(ctx, state.currentModel));
+		return handleTurnEnd(event as PiTurnEndEventLike, ctx, state);
+	});
 
 	return state;
 }

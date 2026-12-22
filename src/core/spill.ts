@@ -5,10 +5,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
 	accessSync,
+	closeSync,
 	constants as fsConstants,
+	fstatSync,
 	linkSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
+	readSync,
 	renameSync,
 	statSync,
 	unlinkSync,
@@ -414,6 +418,54 @@ export function readSpillTextIfReadable(
 		accessSync(candidate, fsConstants.R_OK);
 		if (ptr.bytes > 0 && st.size !== ptr.bytes) return null;
 		return readFileSync(candidate, "utf8");
+	} catch {
+		return null;
+	}
+}
+
+export function readTailTextIfReadable(
+	filePath: string,
+	maxBytes = 65_536,
+): string | null {
+	const trimmed = filePath.trim();
+	if (!trimmed || !path.isAbsolute(trimmed)) return null;
+	const candidate = path.resolve(trimmed);
+	const cap =
+		Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : 65_536;
+	try {
+		const preStat = statSync(candidate);
+		if (!preStat.isFile()) return null;
+		accessSync(candidate, fsConstants.R_OK);
+		if (preStat.size === 0) return "";
+		const fd = openSync(candidate, "r");
+		try {
+			const st = fstatSync(fd);
+			if (!st.isFile() || st.size <= 0) return "";
+			const readLen = Math.min(st.size, cap);
+			const offset = st.size - readLen;
+			const buf = Buffer.allocUnsafe(readLen);
+			let totalRead = 0;
+			while (totalRead < readLen) {
+				const n = readSync(
+					fd,
+					buf,
+					totalRead,
+					readLen - totalRead,
+					offset + totalRead,
+				);
+				if (n <= 0) break;
+				totalRead += n;
+			}
+			let start = 0;
+			if (offset > 0) {
+				while (start < totalRead && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+					start += 1;
+				}
+			}
+			return buf.subarray(start, totalRead).toString("utf8");
+		} finally {
+			closeSync(fd);
+		}
 	} catch {
 		return null;
 	}
