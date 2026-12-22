@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- Compact multi-block `toolResult` messages containing embedded `CtxPtrRecord` blocks in-place so appended sibling text (e.g. `fail_fast_plugin` `codemode` timeout summaries) is never dropped during epoch compaction (Audit3 I).
+- Unify token estimation via `estimateMsgTokens`/`estimateBlocksTokens` across multi-block `toolResult` candidate screening, threshold gating, and net-reclaim accounting, preventing synthetic newline inflation and empty-block sign flips (Audit3 J).
+- Keep image-adjacent short text captions standalone during `admitMixedToolBlocks` run grouping so `[image, caption, longText]` survives both fast admission and slow epoch compaction (Audit3 K).
+- Canonicalize `spillDir` via `path.resolve` in `resolveSpillPaths` and avoid doubling relative paths in `verifyExistingSpillReadable` (Audit3 L).
+- Restrict `StateAnchor.compacted_ptrs` to readable/trusted pointers so stale deleted spill files are never re-added by the anchor scan (Audit3 M).
+- Parse shell command segments outside quotes and require explicit probe binaries (`curl`/`wget`/etc.) matching the target URL (or matching `webfetch`/`fetch` `args.url`) before promoting URLs to `verified_addrs_urls`; exclude `printf`/`echo`/`cat` literals from execution inspection (Audit3 N).
+- Track per-call effective `codemode` `timeout_ms` across `tool_call -> tool_result` (via `extractCodemodeTimeoutMs`) so `script_timeout_ms` reports the applied timeout instead of always printing the global ceiling (Audit3 O).
+- Estimate image blocks independently via `IMAGE_BLOCK_EST_TOK` and skip text-density EWMA learning on turns containing non-text (`image`/`audio`) content (Audit3 P).
 - Preserve explicit caller `timeout` verbatim in `wrapBashOperations` (fractional seconds intact, invalid `<= 0` passed through to host validation) while still filling `defaultBashSec` when omitted and clamping positive finite values to `maxBashSec` (Re-audit A).
 - Enforce a whole-message UTF-8 text budget across mixed text+image `toolResult` blocks via `admitMixedToolBlocks`, preserving short captions verbatim, image order/bytes intact, and rolling back created spill files on failure (Re-audit B).
 - Verify existing spill files remain readable and size-matched via `verifyExistingSpillReadable` (mapping `displayDir -> spillDir` with containment checks) before tombstoning inline slices (Re-audit C).

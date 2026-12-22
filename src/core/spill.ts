@@ -83,7 +83,8 @@ export function resolveSpillPaths(opts: {
 			? sanitizeToken(trimmedSession)
 			: null;
 
-	const hostBase = opts.spillDir?.trim() || "";
+	const rawHostBase = opts.spillDir?.trim() || "";
+	const hostBase = rawHostBase ? path.resolve(rawHostBase) : "";
 	const hostPath = hostBase
 		? safeSession
 			? path.join(hostBase, safeSession, fileName)
@@ -359,11 +360,16 @@ export function verifyExistingSpillReadable(
 		candidate = path.resolve(hostRoot, rel);
 		if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
 	} else if (path.isAbsolute(ptr.ptr)) {
-		candidate = ptr.ptr;
+		candidate = path.resolve(ptr.ptr);
 	} else if (spillBase) {
 		const hostRoot = path.resolve(spillBase);
-		candidate = path.resolve(hostRoot, ptr.ptr);
-		if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
+		const direct = path.resolve(ptr.ptr);
+		if (direct.startsWith(`${hostRoot}${path.sep}`)) {
+			candidate = direct;
+		} else {
+			candidate = path.resolve(hostRoot, ptr.ptr);
+			if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
+		}
 	} else {
 		return false;
 	}

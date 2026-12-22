@@ -334,6 +334,21 @@ export interface AdmitMixedToolOutput {
 }
 
 const MULTI_RUN_STUB = "[see ctx_ptr above]";
+const CAPTION_MAX_BYTES = 256;
+
+function isImageAdjacentShortCaption(
+	blocks: readonly ToolContentBlockLike[],
+	idx: number,
+): boolean {
+	const cur = blocks[idx];
+	if (cur?.type !== "text" || typeof cur.text !== "string") return false;
+	if (cur.text.trim().length === 0) return false;
+	if (Buffer.byteLength(cur.text, "utf8") > CAPTION_MAX_BYTES) return false;
+	const prevIsNonText = idx > 0 && blocks[idx - 1]?.type !== "text";
+	const nextIsNonText =
+		idx + 1 < blocks.length && blocks[idx + 1]?.type !== "text";
+	return prevIsNonText || nextIsNonText;
+}
 
 export function admitMixedToolBlocks(
 	input: AdmitMixedToolInput,
@@ -363,6 +378,19 @@ export function admitMixedToolBlocks(
 	while (i < input.blocks.length) {
 		const b = input.blocks[i];
 		if (b?.type === "text" && typeof b.text === "string") {
+			if (isImageAdjacentShortCaption(input.blocks, i)) {
+				const rawBytes = Buffer.byteLength(b.text, "utf8");
+				totalTextBytes += rawBytes;
+				runs.push({
+					startIdx: i,
+					endIdx: i,
+					blocks: [b],
+					joinedText: b.text,
+					rawBytes,
+				});
+				i += 1;
+				continue;
+			}
 			const startIdx = i;
 			const runBlocks: ToolContentBlockLike[] = [];
 			const parts: string[] = [];
@@ -370,6 +398,9 @@ export function admitMixedToolBlocks(
 			while (i < input.blocks.length) {
 				const cur = input.blocks[i];
 				if (cur?.type !== "text" || typeof cur.text !== "string") break;
+				if (i > startIdx && isImageAdjacentShortCaption(input.blocks, i)) {
+					break;
+				}
 				runBlocks.push(cur);
 				parts.push(cur.text);
 				runBytes += Buffer.byteLength(cur.text, "utf8");

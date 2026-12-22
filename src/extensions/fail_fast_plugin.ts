@@ -13,6 +13,7 @@ import {
 } from "../core/config.ts";
 import {
 	type BashOperationsLike,
+	extractCodemodeTimeoutMs,
 	guardCodemodeCall,
 	type LivenessEvent,
 	wrapBashOperations,
@@ -143,28 +144,53 @@ export function emitLivenessNotice(
 	);
 }
 
+const MAX_CODEMODE_TIMEOUT_ENTRIES = 256;
+
 export function handleCodemodeHooks(
 	pi: PiFailFastApiLike,
 	getConfig: () => RuntimeConfig,
+	timeoutMap?: Map<string, number>,
 ): void {
+	const codemodeTimeoutByCallId = timeoutMap ?? new Map<string, number>();
+
 	pi.on("tool_call", (event) => {
 		const ev = event as {
 			toolName?: string;
+			toolCallId?: string;
 			input?: Record<string, unknown>;
 		};
 		if (ev.toolName !== "codemode" || !ev.input) return undefined;
 		const maxMs = getConfig().hardCaps.maxCodemodeMs;
-		if (maxMs === undefined || typeof ev.input.code !== "string") {
+		if (typeof ev.input.code !== "string") {
 			return undefined;
 		}
-		const guard = guardCodemodeCall({ maxTimeoutMs: maxMs });
-		ev.input.code = guard.patchScript(ev.input.code);
+		let nextCode = ev.input.code;
+		if (maxMs !== undefined) {
+			const guard = guardCodemodeCall({ maxTimeoutMs: maxMs });
+			nextCode = guard.patchScript(nextCode);
+			ev.input.code = nextCode;
+		}
+		const effectiveMs = extractCodemodeTimeoutMs(nextCode);
+		if (effectiveMs !== undefined && ev.toolCallId) {
+			if (
+				!codemodeTimeoutByCallId.has(ev.toolCallId) &&
+				codemodeTimeoutByCallId.size >= MAX_CODEMODE_TIMEOUT_ENTRIES
+			) {
+				const oldestKey = codemodeTimeoutByCallId.keys().next().value;
+				if (oldestKey !== undefined) {
+					codemodeTimeoutByCallId.delete(oldestKey);
+				}
+			}
+			codemodeTimeoutByCallId.set(ev.toolCallId, effectiveMs);
+		}
 		return undefined;
 	});
 
 	pi.on("tool_result", (event) => {
 		const ev = event as {
 			toolName?: string;
+			toolCallId?: string;
+			input?: Record<string, unknown>;
 			isError?: boolean;
 			details?: unknown;
 			content?: readonly {
@@ -174,6 +200,12 @@ export function handleCodemodeHooks(
 			}[];
 			structuredContent?: Record<string, unknown>;
 		};
+		const recordedMs = ev.toolCallId
+			? codemodeTimeoutByCallId.get(ev.toolCallId)
+			: undefined;
+		if (ev.toolCallId) {
+			codemodeTimeoutByCallId.delete(ev.toolCallId);
+		}
 		if (ev.toolName !== "codemode" || !ev.isError || !ev.content) {
 			return undefined;
 		}
@@ -182,8 +214,28 @@ export function handleCodemodeHooks(
 			.map((p) => p.text ?? "")
 			.join("\n");
 		const maxMs = getConfig().hardCaps.maxCodemodeMs;
+		const inputCode =
+			ev.input && typeof ev.input.code === "string" ? ev.input.code : undefined;
+		const fromInputRaw = inputCode
+			? extractCodemodeTimeoutMs(inputCode)
+			: undefined;
+		const fromInput =
+			fromInputRaw !== undefined && maxMs !== undefined
+				? Math.min(fromInputRaw, maxMs)
+				: fromInputRaw;
+		const textMatch = /Script timed out after (\d+)\s*ms/i.exec(combined);
+		const fromText = textMatch?.[1] ? Number(textMatch[1]) : undefined;
+		const effectiveTimeoutMs =
+			recordedMs ??
+			fromInput ??
+			(fromText !== undefined && Number.isFinite(fromText) && fromText > 0
+				? fromText
+				: undefined) ??
+			maxMs;
 		const guard = guardCodemodeCall(
-			maxMs !== undefined ? { maxTimeoutMs: maxMs } : undefined,
+			effectiveTimeoutMs !== undefined
+				? { maxTimeoutMs: effectiveTimeoutMs }
+				: undefined,
 		);
 		const summary = guard.summarizeTimeout(ev.details, combined, ev.isError);
 		if (!summary) return undefined;
@@ -294,10 +346,13 @@ export async function failFastPlugin(
 		};
 	};
 
+	const codemodeTimeoutByCallId = new Map<string, number>();
+
 	pi.on("session_start", (_event, ctx) => {
 		currentTurnIndex = 0;
 		activeCtx = ctx;
 		updateSessionId(ctx);
+		codemodeTimeoutByCallId.clear();
 		emitLivenessNotice(ctx, STATUS_KEY, null);
 	});
 
@@ -308,7 +363,7 @@ export async function failFastPlugin(
 		updateSessionId(ctx);
 	});
 
-	handleCodemodeHooks(pi, readConfig);
+	handleCodemodeHooks(pi, readConfig, codemodeTimeoutByCallId);
 
 	const piExports = await resolvePiBashExports(opts.piCodingAgent);
 	let bashWrapped = false;

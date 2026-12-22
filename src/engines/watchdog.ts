@@ -173,6 +173,28 @@ function sliceUtf8Tail(raw: Buffer, maxBytes: number): string {
 	return codepoints.slice(keepFrom).join("");
 }
 
+export function extractCodemodeTimeoutMs(code: string): number | undefined {
+	const newlineIdx = code.indexOf("\n");
+	const firstLine = newlineIdx === -1 ? code : code.slice(0, newlineIdx);
+	const optMatch = /^\s*\/\/\s*@options:\s*(\{.*\})\s*$/.exec(firstLine);
+	if (!optMatch?.[1]) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(optMatch[1]);
+		if (!isPlainRecord(parsed)) return undefined;
+		const rawTimeout = parsed.timeout_ms;
+		if (
+			typeof rawTimeout === "number" &&
+			Number.isFinite(rawTimeout) &&
+			rawTimeout > 0
+		) {
+			return Math.trunc(rawTimeout);
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
 export function patchCodemodeOptions(
 	code: string,
 	maxTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,

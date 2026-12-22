@@ -75,7 +75,11 @@ export interface PiTurnEndEventLike {
 	readonly toolResults: readonly {
 		readonly content?:
 			| string
-			| readonly { readonly type: string; readonly text?: string }[];
+			| readonly {
+					readonly type: string;
+					readonly text?: string;
+					readonly [key: string]: unknown;
+			  }[];
 	}[];
 	readonly entries: readonly unknown[];
 	readonly continue: boolean;
@@ -154,6 +158,12 @@ function extractTextFromParts(
 		.filter((p) => p.type === "text" && typeof p.text === "string")
 		.map((p) => p.text ?? "")
 		.join("\n");
+}
+
+function hasNonTextParts(
+	content: string | readonly { readonly type: string }[] | undefined,
+): boolean {
+	return Array.isArray(content) && content.some((p) => p.type !== "text");
 }
 
 export function registerCtxFlags(pi: PiExtensionApiLike): void {
@@ -404,11 +414,18 @@ export function handleTurnEnd(
 
 	state.telemetryState = plan.telemetryState;
 	state.nlState = plan.wrapupDecision.state;
+	const hasNonTextInTurn =
+		event.toolResults.some((tr) => hasNonTextParts(tr.content)) ||
+		(Array.isArray(event.message.content) &&
+			event.message.content.some(
+				(b) => b.type === "image" || b.type === "audio",
+			));
 	state.prevPromptTok = promptTok + outputTok;
 	state.prevContextEntriesCount = ctxEntriesCount;
 	const cleanContinuation =
 		!hadQueuedInput &&
 		!externallyShrank &&
+		!hasNonTextInTurn &&
 		promptTok > 0 &&
 		event.entries.length === 0 &&
 		!plan.compactionPlan.triggered &&

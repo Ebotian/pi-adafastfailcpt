@@ -27,6 +27,7 @@ export type { DynamicBand, ModelMetadataLike, TelemetryState };
 
 export const STATE_ANCHOR_MAX_TOK = 400;
 export const TOMBSTONE_EST_TOK = 150;
+export const IMAGE_BLOCK_EST_TOK = 1_200;
 export const NL_WRAPUP_OFFSET_SEC = 90;
 export const NL_MAX_RECOVERIES_PER_INCIDENT = 1;
 export const NL_BUDGET_CUE =
@@ -269,6 +270,8 @@ function estimateMsgTokens(
 		} else if (b.type === "text" && typeof b.text === "string") {
 			total += est(b.text);
 			if (msg.role === "assistant") actionParts.push(b.text);
+		} else if (b.type === "image") {
+			total += IMAGE_BLOCK_EST_TOK;
 		} else if (b.type === "toolCall") {
 			const serialized = JSON.stringify({
 				name: b.name,
@@ -356,46 +359,148 @@ export function rankEvictionCandidates(
 	return scored.sort((a, b) => b.priority - a.priority);
 }
 
-const NETWORK_PROBE_RX =
-	/\b(?:curl|wget|xh|http|nc|ncat|nmap|dig|host|nslookup|fetch)\b/i;
+const NETWORK_PROBE_BINS = new Set([
+	"curl",
+	"wget",
+	"xh",
+	"http",
+	"httpie",
+	"nc",
+	"ncat",
+	"nmap",
+	"dig",
+	"host",
+	"nslookup",
+]);
 
-function extractUrlHost(rawUrl: string): string | null {
+const NON_INSPECTION_BINS = new Set(["echo", "printf", "cat", "true", "false"]);
+
+function normalizeUrlForMatch(rawUrl: string): string {
+	const trimmed = rawUrl.trim();
 	try {
-		return new URL(rawUrl).hostname || null;
+		const u = new URL(trimmed);
+		const pathname = u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, "");
+		return `${u.protocol}//${u.host}${pathname}${u.search}`;
 	} catch {
-		return null;
+		return trimmed.replace(/\/+$/, "");
 	}
 }
 
+function parseShellSegments(
+	command: string,
+): Array<{ readonly bin: string; readonly argsText: string }> {
+	const segments: string[] = [];
+	let cur = "";
+	let quote: "'" | '"' | null = null;
+	let escaped = false;
+	for (let i = 0; i < command.length; i += 1) {
+		const ch = command[i] ?? "";
+		if (escaped) {
+			cur += ch;
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && quote !== "'") {
+			cur += ch;
+			escaped = true;
+			continue;
+		}
+		if (quote !== null) {
+			cur += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			cur += ch;
+			quote = ch;
+			continue;
+		}
+		const next = command[i + 1] ?? "";
+		if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			i += 1;
+			continue;
+		}
+		if (ch === ";" || ch === "|" || ch === "\n") {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			continue;
+		}
+		cur += ch;
+	}
+	if (cur.trim()) segments.push(cur.trim());
+
+	return segments.map((seg) => {
+		let rest = seg.trim();
+		while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/.test(rest)) {
+			rest = rest.replace(
+				/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/,
+				"",
+			);
+		}
+		const m = /^(\S+)([\s\S]*)$/.exec(rest);
+		if (!m?.[1]) return { bin: "", argsText: "" };
+		const rawBin = m[1].replace(/^["']+|["']+$/g, "");
+		const base = rawBin.split("/").pop() ?? rawBin;
+		return { bin: base.toLowerCase(), argsText: (m[2] ?? "").trim() };
+	});
+}
+
 function isNetworkVerificationCall(
-	meta: { readonly name: string; readonly command: string } | undefined,
+	meta:
+		| {
+				readonly name: string;
+				readonly command: string;
+				readonly targetUrl: string;
+		  }
+		| undefined,
 	url: string,
 ): boolean {
 	if (!meta) return false;
+	const targetNorm = normalizeUrlForMatch(url);
 	if (
 		meta.name === "webfetch" ||
 		meta.name === "web_fetch" ||
 		meta.name === "fetch"
 	) {
-		return true;
+		return (
+			meta.targetUrl.length > 0 &&
+			normalizeUrlForMatch(meta.targetUrl) === targetNorm
+		);
 	}
-	if (
-		(meta.name === "bash" || meta.name === "codemode") &&
-		NETWORK_PROBE_RX.test(meta.command)
-	) {
-		if (meta.command.includes(url)) return true;
-		const host = extractUrlHost(url);
-		if (host && meta.command.includes(host)) return true;
+	if (meta.name === "bash" || meta.name === "codemode") {
+		for (const seg of parseShellSegments(meta.command)) {
+			if (!NETWORK_PROBE_BINS.has(seg.bin)) continue;
+			if (seg.argsText.includes(url)) return true;
+			for (const tok of seg.argsText.split(/\s+/)) {
+				const cleaned = tok.replace(/^["']+|["']+$/g, "");
+				if (
+					cleaned.startsWith("http") &&
+					normalizeUrlForMatch(cleaned) === targetNorm
+				) {
+					return true;
+				}
+			}
+		}
 	}
 	return false;
 }
 
 function isExecInspectionCall(
-	meta: { readonly name: string; readonly command: string } | undefined,
+	meta:
+		| {
+				readonly name: string;
+				readonly command: string;
+				readonly targetUrl: string;
+		  }
+		| undefined,
 ): boolean {
-	return (
-		meta !== undefined &&
-		(meta.name === "bash" || meta.name === "codemode" || meta.name === "cm_pty")
+	if (!meta) return false;
+	if (meta.name === "codemode" || meta.name === "cm_pty") return true;
+	if (meta.name !== "bash") return false;
+	return parseShellSegments(meta.command).some(
+		(seg) => seg.bin.length > 0 && !NON_INSPECTION_BINS.has(seg.bin),
 	);
 }
 
@@ -409,6 +514,8 @@ function estimateBlocksTokens(
 			total += Math.ceil(b.thinking.length * rhoHat);
 		} else if (b.type === "text" && typeof b.text === "string") {
 			total += Math.ceil(b.text.length * rhoHat);
+		} else if (b.type === "image") {
+			total += IMAGE_BLOCK_EST_TOK;
 		} else if (b.type === "toolCall") {
 			total += Math.ceil(
 				JSON.stringify({ name: b.name, arguments: b.arguments }).length *
@@ -426,6 +533,10 @@ export function buildStateAnchor(opts: {
 	readonly rhoHat: number;
 	readonly maxTok?: number;
 	readonly extraPatterns?: readonly RegExp[];
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly skipDiskWrite?: boolean;
+	readonly trustedExistingPtrs?: ReadonlySet<string>;
 }): StateAnchor {
 	const maxTok = opts.maxTok ?? STATE_ANCHOR_MAX_TOK;
 	const conservativeRho = Math.max(opts.rhoHat, 0.535);
@@ -440,7 +551,11 @@ export function buildStateAnchor(opts: {
 	const writePathByCallId = new Map<string, string>();
 	const toolMetaByCallId = new Map<
 		string,
-		{ readonly name: string; readonly command: string }
+		{
+			readonly name: string;
+			readonly command: string;
+			readonly targetUrl: string;
+		}
 	>();
 	const extra = opts.extraPatterns ?? [];
 
@@ -453,13 +568,10 @@ export function buildStateAnchor(opts: {
 					const args = isPlainRecord(block.arguments) ? block.arguments : {};
 					const id = typeof block.id === "string" ? block.id : "";
 					const rawCommand =
-						typeof args.command === "string"
-							? args.command
-							: typeof args.url === "string"
-								? args.url
-								: "";
+						typeof args.command === "string" ? args.command : "";
+					const targetUrl = typeof args.url === "string" ? args.url.trim() : "";
 					if (id) {
-						toolMetaByCallId.set(id, { name, command: rawCommand });
+						toolMetaByCallId.set(id, { name, command: rawCommand, targetUrl });
 					}
 					if (
 						(name === "write" || name === "edit") &&
@@ -491,7 +603,18 @@ export function buildStateAnchor(opts: {
 				const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
 				const meta = callId ? toolMetaByCallId.get(callId) : undefined;
 				if (existing) {
-					ptrs.add(existing.ptr);
+					const ptrReadable = opts.trustedExistingPtrs
+						? opts.trustedExistingPtrs.has(existing.ptr)
+						: verifyExistingSpillReadable(existing, {
+								...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+								...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+								...(opts.skipDiskWrite !== undefined
+									? { skipDiskWrite: opts.skipDiskWrite }
+									: {}),
+							});
+					if (ptrReadable) {
+						ptrs.add(existing.ptr);
+					}
 				}
 				if (isError) {
 					if (callId) {
@@ -809,7 +932,19 @@ export function selectEpochActions(opts: {
 			const hasNonText =
 				Array.isArray(primary.content) &&
 				primary.content.some((b) => b.type !== "text");
-			if (hasNonText && Array.isArray(primary.content)) {
+			const hasEmbeddedPtrBlock =
+				Array.isArray(primary.content) &&
+				primary.content.length > 1 &&
+				primary.content.some(
+					(b) =>
+						b.type === "text" &&
+						typeof b.text === "string" &&
+						parseExistingCtxPtr(b.text) !== null,
+				);
+			if (
+				(hasNonText || hasEmbeddedPtrBlock) &&
+				Array.isArray(primary.content)
+			) {
 				const compactBlockIndices: number[] = [];
 				const targetedTexts: string[] = [];
 				let totalEstTok = 0;
@@ -900,7 +1035,7 @@ export function selectEpochActions(opts: {
 				existingPtr !== null && !rawText.includes("\n---slice---\n");
 			if (isAlreadyTombstone) continue;
 
-			const estTok = Math.ceil(rawText.length * rhoHat);
+			const estTok = estimateMsgTokens(primary, rhoHat).total;
 			if (estTok < policy.minToolTok) continue;
 
 			const gzRatio = existingPtr
@@ -1100,8 +1235,11 @@ export function selectEpochActions(opts: {
 			ptr = built.record;
 		}
 		const tombstoneText = formatTombstone(ptr);
-		const beforeTok = Math.ceil(cand.rawText.length * rhoHat);
-		const afterTok = Math.ceil(tombstoneText.length * rhoHat);
+		const beforeTok = cand.tokens;
+		const afterTok = estimateBlocksTokens(
+			[{ type: "text", text: tombstoneText }],
+			rhoHat,
+		);
 		const actualReclaim = beforeTok - afterTok;
 		if (actualReclaim <= 0) {
 			removeSpillFile(writtenHostPath);
@@ -1144,6 +1282,12 @@ export function selectEpochActions(opts: {
 		compactedPtrs,
 		rhoHat,
 		extraPatterns: extra,
+		trustedExistingPtrs: new Set(compactedPtrs),
+		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+		...(opts.skipDiskWrite !== undefined
+			? { skipDiskWrite: opts.skipDiskWrite }
+			: {}),
 	});
 	const stateAnchorEntry: BoundaryCustomMessage = {
 		type: "custom_message",
