@@ -288,6 +288,13 @@ function estimateMsgTokens(
 	};
 }
 
+export function estimateMessageTokens(
+	msg: SessionMessageLike,
+	rhoHat: number,
+): number {
+	return estimateMsgTokens(msg, rhoHat).total;
+}
+
 function isTruncatedOrEmptyToolCall(message: AssistantMessageLike): boolean {
 	if (message.role !== "assistant") return false;
 	if (message.stopReason === "length") return true;
@@ -379,10 +386,10 @@ function normalizeUrlForMatch(rawUrl: string): string {
 	const trimmed = rawUrl.trim();
 	try {
 		const u = new URL(trimmed);
-		const pathname = u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, "");
+		const pathname = u.pathname === "/" ? "" : u.pathname;
 		return `${u.protocol}//${u.host}${pathname}${u.search}`;
 	} catch {
-		return trimmed.replace(/\/+$/, "");
+		return trimmed;
 	}
 }
 
@@ -571,6 +578,10 @@ export function buildStateAnchor(opts: {
 						typeof args.command === "string" ? args.command : "";
 					const targetUrl = typeof args.url === "string" ? args.url.trim() : "";
 					if (id) {
+						// Reset any prior state for reused toolCallIds so old failed writes cannot leak.
+						writePathByCallId.delete(id);
+						cmdByCallId.delete(id);
+						toolMetaByCallId.delete(id);
 						toolMetaByCallId.set(id, { name, command: rawCommand, targetUrl });
 					}
 					if (
@@ -632,7 +643,12 @@ export function buildStateAnchor(opts: {
 				} else {
 					if (callId) {
 						const writtenPath = writePathByCallId.get(callId);
-						if (writtenPath) {
+						const isWriteCall = meta?.name === "write" || meta?.name === "edit";
+						const isWriteResult =
+							!msg.toolName ||
+							msg.toolName === "write" ||
+							msg.toolName === "edit";
+						if (writtenPath && isWriteCall && isWriteResult) {
 							filesWritten.add(writtenPath);
 						}
 					}
@@ -655,6 +671,11 @@ export function buildStateAnchor(opts: {
 							}
 						}
 					}
+				}
+				if (callId) {
+					writePathByCallId.delete(callId);
+					cmdByCallId.delete(callId);
+					toolMetaByCallId.delete(callId);
 				}
 			}
 		}

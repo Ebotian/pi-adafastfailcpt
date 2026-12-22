@@ -370,6 +370,7 @@ export function admitMixedToolBlocks(
 		readonly blocks: ToolContentBlockLike[];
 		readonly joinedText: string;
 		readonly rawBytes: number;
+		readonly isCaption: boolean;
 	}
 
 	const runs: TextRun[] = [];
@@ -387,6 +388,7 @@ export function admitMixedToolBlocks(
 					blocks: [b],
 					joinedText: b.text,
 					rawBytes,
+					isCaption: true,
 				});
 				i += 1;
 				continue;
@@ -414,6 +416,7 @@ export function admitMixedToolBlocks(
 				blocks: runBlocks,
 				joinedText,
 				rawBytes: Buffer.byteLength(joinedText, "utf8"),
+				isCaption: false,
 			});
 		} else {
 			i += 1;
@@ -453,18 +456,46 @@ export function admitMixedToolBlocks(
 		};
 	}
 
-	// Preserve small text runs (e.g. short captions) verbatim before allocating remainder.
-	const sortedRunIndices = runs
-		.map((_, idx) => idx)
-		.sort((a, b) => (runs[a]?.rawBytes ?? 0) - (runs[b]?.rawBytes ?? 0));
+	// Two-pass spill-reserve-aware allocation: keep image-adjacent short captions
+	// first as long as remaining non-kept runs still fit a combined pointer + stubs.
+	const stubBytes = Buffer.byteLength(MULTI_RUN_STUB, "utf8");
+	const MIN_PRIMARY_SPILL_BYTES = 512;
+	const minReserveForSpilled = (spilledCount: number): number =>
+		spilledCount <= 0
+			? 0
+			: MIN_PRIMARY_SPILL_BYTES + (spilledCount - 1) * stubBytes;
+
 	let remainingBudget = totalBudgetBytes;
-	let remainingCount = runs.length;
 	const keepVerbatim = new Set<number>();
-	for (const rIdx of sortedRunIndices) {
+
+	const captionIndices = runs
+		.map((_, idx) => idx)
+		.filter((idx) => runs[idx]?.isCaption === true)
+		.sort((a, b) => (runs[a]?.rawBytes ?? 0) - (runs[b]?.rawBytes ?? 0));
+	for (const rIdx of captionIndices) {
+		const run = runs[rIdx];
+		if (!run) continue;
+		const spilledAfter = runs.length - keepVerbatim.size - 1;
+		if (remainingBudget - run.rawBytes >= minReserveForSpilled(spilledAfter)) {
+			keepVerbatim.add(rIdx);
+			remainingBudget -= run.rawBytes;
+		}
+	}
+
+	const otherIndices = runs
+		.map((_, idx) => idx)
+		.filter((idx) => !keepVerbatim.has(idx))
+		.sort((a, b) => (runs[a]?.rawBytes ?? 0) - (runs[b]?.rawBytes ?? 0));
+	let remainingCount = runs.length - keepVerbatim.size;
+	for (const rIdx of otherIndices) {
 		const run = runs[rIdx];
 		if (!run) continue;
 		const share = Math.floor(remainingBudget / Math.max(1, remainingCount));
-		if (run.rawBytes <= share) {
+		const spilledAfter = runs.length - keepVerbatim.size - 1;
+		if (
+			run.rawBytes <= share &&
+			remainingBudget - run.rawBytes >= minReserveForSpilled(spilledAfter)
+		) {
 			keepVerbatim.add(rIdx);
 			remainingBudget -= run.rawBytes;
 			remainingCount -= 1;

@@ -5,7 +5,10 @@
 import { randomBytes } from "node:crypto";
 import {
 	atomicSpillBytes,
+	CTX_PTR_MARKER,
+	type CtxPtrRecord,
 	getDefaultSpillDir,
+	readSpillTextIfReadable,
 	resolveSpillPaths,
 } from "../core/spill.ts";
 import {
@@ -28,6 +31,7 @@ export const PROGRAM_TIMEOUT_TAIL_BYTES = 2_048;
 export const MAX_WATCHDOG_CAPTURE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_CODEMODE_TIMEOUT_MS = 90_000;
 export const DEFAULT_WATCHDOG_TICK_MS = 250;
+export const MAX_CODEMODE_SUMMARY_BYTES = 16_384;
 
 export interface BashOperationsLike {
 	readonly exec: (
@@ -305,9 +309,70 @@ export function formatTimeoutReceipt(opts: {
 	};
 }
 
+export function detectCodemodeTimeoutText(
+	combinedText: string,
+	opts?: {
+		readonly spillDir?: string;
+		readonly displayDir?: string;
+	},
+): {
+	readonly timedOut: boolean;
+	readonly timeoutMs?: number;
+	readonly fromSpill: boolean;
+} {
+	const extractMs = (text: string): number | undefined => {
+		const m = /Script timed out after (\d+)\s*ms/i.exec(text);
+		if (!m?.[1]) return undefined;
+		const n = Number(m[1]);
+		return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined;
+	};
+	if (combinedText.includes("Script timed out")) {
+		const timeoutMs = extractMs(combinedText);
+		return {
+			timedOut: true,
+			...(timeoutMs !== undefined ? { timeoutMs } : {}),
+			fromSpill: false,
+		};
+	}
+	const firstLine = combinedText.split("\n", 1)[0] ?? "";
+	if (firstLine.includes(CTX_PTR_MARKER)) {
+		try {
+			const parsed: unknown = JSON.parse(firstLine);
+			if (isPlainRecord(parsed) && typeof parsed.ptr === "string") {
+				const spilled = readSpillTextIfReadable(
+					parsed as unknown as CtxPtrRecord,
+					opts,
+				);
+				if (spilled?.includes("Script timed out")) {
+					const timeoutMs = extractMs(spilled);
+					return {
+						timedOut: true,
+						...(timeoutMs !== undefined ? { timeoutMs } : {}),
+						fromSpill: true,
+					};
+				}
+			}
+		} catch {
+			// Ignore malformed JSON header.
+		}
+	}
+	return { timedOut: false, fromSpill: false };
+}
+
+export interface CodemodeSummaryOptions {
+	readonly maxBytes?: number;
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly turnIndex?: number;
+	readonly callId?: string;
+	readonly includeTimeoutNote?: boolean;
+}
+
 export function formatCodemodeSummary(
 	details: unknown,
 	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	opts?: CodemodeSummaryOptions,
 ): string | null {
 	if (!isPlainRecord(details) || !Array.isArray(details.calls)) {
 		return null;
@@ -335,12 +400,87 @@ export function formatCodemodeSummary(
 		});
 	}
 	if (completed.length === 0) return null;
-	return JSON.stringify({
-		domain: "program",
-		timed_out: true,
-		script_timeout_ms: Math.max(1, Math.trunc(scriptTimeoutMs)),
+
+	const timeoutVal = Math.max(1, Math.trunc(scriptTimeoutMs));
+	const basePayload = {
+		domain: "program" as const,
+		timed_out: true as const,
+		script_timeout_ms: timeoutVal,
+		...(opts?.includeTimeoutNote ? { timeout_note: "Script timed out" } : {}),
+	};
+	const fullJson = JSON.stringify({
+		...basePayload,
 		completed_calls: completed,
 	});
+	const maxBytes =
+		opts?.maxBytes !== undefined &&
+		Number.isFinite(opts.maxBytes) &&
+		opts.maxBytes > 0
+			? Math.trunc(opts.maxBytes)
+			: MAX_CODEMODE_SUMMARY_BYTES;
+	if (Buffer.byteLength(fullJson, "utf8") <= maxBytes) {
+		return fullJson;
+	}
+
+	let callsPtr: string | null = null;
+	const effectiveSpillDir = opts?.spillDir?.trim() || getDefaultSpillDir();
+	const rawCallsBuf = Buffer.from(JSON.stringify(completed), "utf8");
+	const baseCallId = `${opts?.callId ?? `codemode_${Date.now()}`}_calls`;
+	for (let attempt = 0; attempt < 4; attempt += 1) {
+		const suffix = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
+		const paths = resolveSpillPaths({
+			spillDir: effectiveSpillDir,
+			...(opts?.displayDir ? { displayDir: opts.displayDir } : {}),
+			...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+			uniqueSuffix: suffix,
+			turnIndex: opts?.turnIndex ?? 0,
+			callId: baseCallId,
+			ext: "json",
+		});
+		if (!paths.hostPath) break;
+		try {
+			atomicSpillBytes(paths.hostPath, rawCallsBuf, { exclusive: true });
+			callsPtr = paths.displayPtr;
+			break;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			callsPtr = null;
+			if (code !== "EEXIST") break;
+		}
+	}
+
+	const buildBounded = (k: number): string => {
+		const headCount = Math.ceil(k / 2);
+		const tailCount = k - headCount;
+		const subset =
+			k === 0
+				? []
+				: tailCount > 0
+					? [...completed.slice(0, headCount), ...completed.slice(-tailCount)]
+					: completed.slice(0, headCount);
+		return JSON.stringify({
+			...basePayload,
+			total_calls: completed.length,
+			omitted_calls: completed.length - subset.length,
+			...(callsPtr ? { calls_ptr: callsPtr } : {}),
+			completed_calls: subset,
+		});
+	};
+
+	let lo = 0;
+	let hi = completed.length;
+	let best = buildBounded(0);
+	while (lo <= hi) {
+		const mid = Math.floor((lo + hi) / 2);
+		const candidate = buildBounded(mid);
+		if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+			best = candidate;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return best;
 }
 
 export function stepWatchdogTick(ctx: {
@@ -580,6 +720,7 @@ export function guardCodemodeCall(opts?: { readonly maxTimeoutMs?: number }): {
 		details: unknown,
 		combinedText: string,
 		isError: boolean,
+		summaryOpts?: CodemodeSummaryOptions,
 	) => string | null;
 	readonly maxTimeoutMs: number;
 } {
@@ -591,11 +732,22 @@ export function guardCodemodeCall(opts?: { readonly maxTimeoutMs?: number }): {
 			details: unknown,
 			combinedText: string,
 			isError: boolean,
+			summaryOpts?: CodemodeSummaryOptions,
 		) => {
-			if (!isError || !combinedText.includes("Script timed out")) {
-				return null;
-			}
-			return formatCodemodeSummary(details, maxTimeoutMs);
+			if (!isError) return null;
+			const detection = detectCodemodeTimeoutText(combinedText, {
+				...(summaryOpts?.spillDir ? { spillDir: summaryOpts.spillDir } : {}),
+				...(summaryOpts?.displayDir
+					? { displayDir: summaryOpts.displayDir }
+					: {}),
+			});
+			if (!detection.timedOut) return null;
+			return formatCodemodeSummary(details, maxTimeoutMs, {
+				...summaryOpts,
+				...(detection.fromSpill && summaryOpts?.includeTimeoutNote === undefined
+					? { includeTimeoutNote: true }
+					: {}),
+			});
 		},
 	};
 }

@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
+	B_CAP,
 	type HardCaps,
 	type RuntimeConfig,
 	type RuntimeConfigInput,
@@ -13,9 +14,12 @@ import {
 } from "../core/config.ts";
 import {
 	type BashOperationsLike,
+	detectCodemodeTimeoutText,
 	extractCodemodeTimeoutMs,
+	formatCodemodeSummary,
 	guardCodemodeCall,
 	type LivenessEvent,
+	MAX_CODEMODE_SUMMARY_BYTES,
 	wrapBashOperations,
 } from "../engines/watchdog.ts";
 
@@ -48,6 +52,7 @@ export interface PiFailFastApiLike {
 	) => void;
 	getFlag: (name: string) => boolean | string | undefined;
 	registerTool: (tool: unknown) => void;
+	appendEntry?: (customType: string, data?: unknown) => void;
 	getSettings?: () => {
 		readonly shellPath?: string;
 		readonly shellCommandPrefix?: string;
@@ -109,19 +114,42 @@ function parseStrictnessFlag(
 	return Number.isFinite(n) ? n : fallback;
 }
 
-export function registerFailFastFlags(pi: PiFailFastApiLike): void {
+export function registerFailFastFlags(
+	pi: PiFailFastApiLike,
+	defaults?: FailFastPluginOptions,
+): void {
+	const strictnessDefault =
+		defaults?.strictness !== undefined && Number.isFinite(defaults.strictness)
+			? String(defaults.strictness)
+			: "0.3";
+	const maxBashDefault =
+		defaults?.hardCaps?.maxBashSec !== undefined &&
+		Number.isFinite(defaults.hardCaps.maxBashSec) &&
+		defaults.hardCaps.maxBashSec > 0
+			? String(defaults.hardCaps.maxBashSec)
+			: undefined;
+	const maxCodemodeDefault =
+		defaults?.hardCaps?.maxCodemodeMs !== undefined &&
+		Number.isFinite(defaults.hardCaps.maxCodemodeMs) &&
+		defaults.hardCaps.maxCodemodeMs > 0
+			? String(defaults.hardCaps.maxCodemodeMs)
+			: undefined;
 	pi.registerFlag("ff-strictness", {
 		description: "Dimensionless fail-fast strictness knob in [0, 1]",
 		type: "string",
-		default: "0.3",
+		default: strictnessDefault,
 	});
 	pi.registerFlag("ff-max-bash-sec", {
 		description: "Optional hard ceiling (seconds) for bash tool calls",
 		type: "string",
+		...(maxBashDefault !== undefined ? { default: maxBashDefault } : {}),
 	});
 	pi.registerFlag("ff-max-codemode-ms", {
 		description: "Optional hard ceiling (ms) for codemode script execution",
 		type: "string",
+		...(maxCodemodeDefault !== undefined
+			? { default: maxCodemodeDefault }
+			: {}),
 	});
 }
 
@@ -150,6 +178,10 @@ export function handleCodemodeHooks(
 	pi: PiFailFastApiLike,
 	getConfig: () => RuntimeConfig,
 	timeoutMap?: Map<string, number>,
+	getContextMeta?: () => {
+		readonly sessionId?: string;
+		readonly turnIndex?: number;
+	},
 ): void {
 	const codemodeTimeoutByCallId = timeoutMap ?? new Map<string, number>();
 
@@ -213,7 +245,14 @@ export function handleCodemodeHooks(
 			.filter((p) => p.type === "text" && typeof p.text === "string")
 			.map((p) => p.text ?? "")
 			.join("\n");
-		const maxMs = getConfig().hardCaps.maxCodemodeMs;
+		const cfg = getConfig();
+		const maxMs = cfg.hardCaps.maxCodemodeMs;
+		const detection = detectCodemodeTimeoutText(combined, {
+			...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
+			...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
+		});
+		if (!detection.timedOut) return undefined;
+
 		const inputCode =
 			ev.input && typeof ev.input.code === "string" ? ev.input.code : undefined;
 		const fromInputRaw = inputCode
@@ -223,21 +262,34 @@ export function handleCodemodeHooks(
 			fromInputRaw !== undefined && maxMs !== undefined
 				? Math.min(fromInputRaw, maxMs)
 				: fromInputRaw;
-		const textMatch = /Script timed out after (\d+)\s*ms/i.exec(combined);
-		const fromText = textMatch?.[1] ? Number(textMatch[1]) : undefined;
 		const effectiveTimeoutMs =
-			recordedMs ??
-			fromInput ??
-			(fromText !== undefined && Number.isFinite(fromText) && fromText > 0
-				? fromText
-				: undefined) ??
-			maxMs;
-		const guard = guardCodemodeCall(
-			effectiveTimeoutMs !== undefined
-				? { maxTimeoutMs: effectiveTimeoutMs }
-				: undefined,
+			recordedMs ?? fromInput ?? detection.timeoutMs ?? maxMs;
+		const meta = getContextMeta?.();
+		const existingTextBytes = ev.content.reduce(
+			(s, p) =>
+				s +
+				(p.type === "text" && typeof p.text === "string"
+					? Buffer.byteLength(p.text, "utf8")
+					: 0),
+			0,
 		);
-		const summary = guard.summarizeTimeout(ev.details, combined, ev.isError);
+		const sepBytes = ev.content.length;
+		const summaryMaxBytes = Math.max(
+			256,
+			Math.min(
+				MAX_CODEMODE_SUMMARY_BYTES,
+				B_CAP - existingTextBytes - sepBytes,
+			),
+		);
+		const summary = formatCodemodeSummary(ev.details, effectiveTimeoutMs, {
+			maxBytes: summaryMaxBytes,
+			...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
+			...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
+			...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+			...(meta?.turnIndex !== undefined ? { turnIndex: meta.turnIndex } : {}),
+			...(ev.toolCallId ? { callId: ev.toolCallId } : {}),
+			...(detection.fromSpill ? { includeTimeoutNote: true } : {}),
+		});
 		if (!summary) return undefined;
 
 		const nextContent = [...ev.content, { type: "text", text: summary }];
@@ -284,7 +336,7 @@ export async function failFastPlugin(
 	readonly getConfig: () => RuntimeConfig;
 	readonly bashWrapped: boolean;
 }> {
-	registerFailFastFlags(pi);
+	registerFailFastFlags(pi, opts);
 
 	const readConfig = (): RuntimeConfig => {
 		const strictness = parseStrictnessFlag(
@@ -354,6 +406,12 @@ export async function failFastPlugin(
 		updateSessionId(ctx);
 		codemodeTimeoutByCallId.clear();
 		emitLivenessNotice(ctx, STATUS_KEY, null);
+		const cfg = readConfig();
+		pi.appendEntry?.("pi-adafastfailcpt:ff-state", {
+			reason: "session_start",
+			strictness: cfg.strictness,
+			hardCaps: cfg.hardCaps,
+		});
 	});
 
 	pi.on("turn_start", (event, ctx) => {
@@ -363,7 +421,10 @@ export async function failFastPlugin(
 		updateSessionId(ctx);
 	});
 
-	handleCodemodeHooks(pi, readConfig, codemodeTimeoutByCallId);
+	handleCodemodeHooks(pi, readConfig, codemodeTimeoutByCallId, () => ({
+		sessionId: activeSessionId,
+		turnIndex: currentTurnIndex,
+	}));
 
 	const piExports = await resolvePiBashExports(opts.piCodingAgent);
 	let bashWrapped = false;

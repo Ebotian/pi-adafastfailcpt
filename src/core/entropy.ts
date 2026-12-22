@@ -5,7 +5,7 @@
 import { deflateSync } from "node:zlib";
 
 const DEFAULT_ERROR_LINE_RX =
-	/\b(?:error|exception|traceback|segfault|sigsegv|denied|failed|fatal|panic|permission denied)\b/i;
+	/\b(?:error|exception|traceback|segfault|sigsegv|denied|failed|fatal|panic|permission denied|timed out|timeout)\b/i;
 
 const HEX_ADDR_RX = /\b0x[0-9a-fA-F]{4,}\b/g;
 const URL_RX = /https?:\/\/[^\s"'<>)]{4,120}/g;

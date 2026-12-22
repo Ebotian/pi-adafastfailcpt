@@ -132,7 +132,8 @@ describe("audit3 regressions (I-P)", () => {
 					}),
 				}).currentTok;
 
-			const runCase = (count: number, len: number) => {
+			// Both pointer text and the state anchor include the displayed path.
+			const runCase = (count: number, len: number, displayDir = "/j") => {
 				const m = {
 					role: "toolResult",
 					toolCallId: "multi",
@@ -158,6 +159,7 @@ describe("audit3 regressions (I-P)", () => {
 					currentTok: 7600,
 					willContinue: true,
 					spillDir: dir,
+					displayDir,
 				}).compactionPlan;
 				if (!plan.triggered) {
 					return {
@@ -190,7 +192,16 @@ describe("audit3 regressions (I-P)", () => {
 			expect(regular.claimed).toBe(regular.remeasured);
 			expect(regular.remeasured).toBeGreaterThanOrEqual(918);
 
-			const nearMin = runCase(53, 50);
+			const shortPath = runCase(53, 50);
+			expect(shortPath.triggered).toBe(true);
+			expect(shortPath.claimed).toBe(shortPath.remeasured);
+			expect(shortPath.remeasured).toBeGreaterThanOrEqual(918);
+
+			const nearMin = runCase(
+				53,
+				50,
+				"/fixtures/audit3/long-display-directory-for-token-cost",
+			);
 			expect(nearMin.triggered).toBe(false);
 			expect(nearMin.claimed).toBe(0);
 			expect(nearMin.remeasured).toBe(0);

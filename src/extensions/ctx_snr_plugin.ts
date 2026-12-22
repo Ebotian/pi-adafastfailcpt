@@ -15,6 +15,7 @@ import { admitMixedToolBlocks, admitToolOutput } from "../engines/admission.ts";
 import {
 	type AssistantMessageLike,
 	type BoundaryDraftEntry,
+	estimateMessageTokens,
 	type NlWrapupState,
 	type ProjectedEntryLike,
 	planTurnBoundary,
@@ -166,21 +167,30 @@ function hasNonTextParts(
 	return Array.isArray(content) && content.some((p) => p.type !== "text");
 }
 
-export function registerCtxFlags(pi: PiExtensionApiLike): void {
+export function registerCtxFlags(
+	pi: PiExtensionApiLike,
+	defaults?: RuntimeConfigInput,
+): void {
+	const pressureDefault =
+		defaults?.pressure !== undefined && Number.isFinite(defaults.pressure)
+			? String(defaults.pressure)
+			: "0.5";
+	const spillDefault = defaults?.spillDir?.trim();
 	pi.registerFlag("ctx-pressure", {
 		description: "Dimensionless context compression pressure knob in [0, 1]",
 		type: "string",
-		default: "0.5",
+		default: pressureDefault,
 	});
 	pi.registerFlag("ctx-force-prune-thinking", {
 		description:
 			"Allow stripping historical thinking blocks even on signature-required models",
 		type: "boolean",
-		default: false,
+		default: defaults?.forcePruneThinking === true,
 	});
 	pi.registerFlag("ctx-spill-dir", {
 		description: "Optional directory for atomic pass-by-pointer spill files",
 		type: "string",
+		...(spillDefault ? { default: spillDefault } : {}),
 	});
 }
 
@@ -376,13 +386,20 @@ export function handleTurnEnd(
 			? state.pendingDeltaChars
 			: undefined;
 
+	const rhoForEst = state.telemetryState?.rhoHat ?? 0.42;
 	let turnToolChars = 0;
+	let turnToolTok = 0;
 	for (const tr of event.toolResults) {
 		turnToolChars += extractTextFromParts(tr.content).length;
+		turnToolTok += estimateMessageTokens(
+			{
+				role: "toolResult",
+				...(tr.content !== undefined ? { content: tr.content } : {}),
+			},
+			rhoForEst,
+		);
 	}
-	const rhoForEst = state.telemetryState?.rhoHat ?? 0.42;
-	const currentTok =
-		promptTok + outputTok + Math.ceil(turnToolChars * rhoForEst);
+	const currentTok = promptTok + outputTok + turnToolTok;
 
 	const willContinue = event.toolResults.length > 0 || event.continue;
 	const plan = planTurnBoundary({
@@ -464,7 +481,7 @@ export function ctxSnrPlugin(
 	pi: PiExtensionApiLike,
 	initialConfig?: RuntimeConfigInput,
 ): CtxPluginState {
-	registerCtxFlags(pi);
+	registerCtxFlags(pi, initialConfig);
 
 	const buildConfig = (
 		model?: ModelMetadataLike,

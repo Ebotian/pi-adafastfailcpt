@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- Detect `Script timed out` in spilled `codemode` outputs via `readSpillTextIfReadable`/`detectCodemodeTimeoutText` and hoist timeout lines in `DEFAULT_ERROR_LINE_RX` (Audit4 R1a).
+- Bound oversized `codemode` timeout summaries under `B_CAP` / `MAX_CODEMODE_SUMMARY_BYTES` by spilling full `details.calls` to a JSON pointer (`calls_ptr`) and binary-searching a head+tail subset (Audit4 R1b).
+- Share `estimateMessageTokens` between `ctx_snr_plugin` turn-end accounting and `epoch.ts` so new image `toolResult`s contribute `IMAGE_BLOCK_EST_TOK` to compaction triggering (Audit4 R2).
+- Register programmatic constructor options (`pressure`, `strictness`, `forcePruneThinking`, `spillDir`, `maxBashSec`, `maxCodemodeMs`) as Pi flag defaults so explicit CLI flags override while omitted flags preserve caller configuration; persist `pi-adafastfailcpt:ff-state` on `session_start` (Audit4 R3).
+- Use a two-pass spill-reserve-aware allocator in `admitMixedToolBlocks` so affordable image-adjacent short captions stay standalone even when `n >= 10` (Audit4 R4).
+- Reset and consume `toolCallId` maps on reuse and completion in `buildStateAnchor` and verify tool names so failed writes cannot leak onto later reads (Audit4 R5).
+- Preserve trailing slashes on non-root URL paths in `normalizeUrlForMatch` (Audit4 R6).
+- Fix path-length sensitivity in Audit3 J regression test by pinning explicit short/long `displayDir` fixtures (Audit4 J).
 - Compact multi-block `toolResult` messages containing embedded `CtxPtrRecord` blocks in-place so appended sibling text (e.g. `fail_fast_plugin` `codemode` timeout summaries) is never dropped during epoch compaction (Audit3 I).
 - Unify token estimation via `estimateMsgTokens`/`estimateBlocksTokens` across multi-block `toolResult` candidate screening, threshold gating, and net-reclaim accounting, preventing synthetic newline inflation and empty-block sign flips (Audit3 J).
 - Keep image-adjacent short text captions standalone during `admitMixedToolBlocks` run grouping so `[image, caption, longText]` survives both fast admission and slow epoch compaction (Audit3 K).

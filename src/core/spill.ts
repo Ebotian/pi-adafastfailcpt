@@ -8,6 +8,7 @@ import {
 	constants as fsConstants,
 	linkSync,
 	mkdirSync,
+	readFileSync,
 	renameSync,
 	statSync,
 	unlinkSync,
@@ -338,6 +339,40 @@ export function fitCtxPtrHeader(
 	return { record: cur, headerLine };
 }
 
+function resolveReadableSpillPath(
+	ptr: CtxPtrRecord,
+	opts: {
+		readonly spillDir?: string;
+		readonly displayDir?: string;
+	} = {},
+): string | null {
+	const displayBase = opts.displayDir?.trim().replace(/\/+$/, "") || "";
+	const spillBase = opts.spillDir?.trim() || "";
+
+	if (displayBase) {
+		if (!spillBase) return null;
+		const prefix = `${displayBase}/`;
+		if (!ptr.ptr.startsWith(prefix)) return null;
+		const rel = ptr.ptr.slice(prefix.length);
+		const hostRoot = path.resolve(spillBase);
+		const candidate = path.resolve(hostRoot, rel);
+		return candidate.startsWith(`${hostRoot}${path.sep}`) ? candidate : null;
+	}
+	if (path.isAbsolute(ptr.ptr)) {
+		return path.resolve(ptr.ptr);
+	}
+	if (spillBase) {
+		const hostRoot = path.resolve(spillBase);
+		const direct = path.resolve(ptr.ptr);
+		if (direct.startsWith(`${hostRoot}${path.sep}`)) {
+			return direct;
+		}
+		const candidate = path.resolve(hostRoot, ptr.ptr);
+		return candidate.startsWith(`${hostRoot}${path.sep}`) ? candidate : null;
+	}
+	return null;
+}
+
 export function verifyExistingSpillReadable(
 	ptr: CtxPtrRecord,
 	opts: {
@@ -347,32 +382,8 @@ export function verifyExistingSpillReadable(
 	} = {},
 ): boolean {
 	if (opts.skipDiskWrite === true) return true;
-	const displayBase = opts.displayDir?.trim().replace(/\/+$/, "") || "";
-	const spillBase = opts.spillDir?.trim() || "";
-	let candidate: string;
-
-	if (displayBase) {
-		if (!spillBase) return false;
-		const prefix = `${displayBase}/`;
-		if (!ptr.ptr.startsWith(prefix)) return false;
-		const rel = ptr.ptr.slice(prefix.length);
-		const hostRoot = path.resolve(spillBase);
-		candidate = path.resolve(hostRoot, rel);
-		if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
-	} else if (path.isAbsolute(ptr.ptr)) {
-		candidate = path.resolve(ptr.ptr);
-	} else if (spillBase) {
-		const hostRoot = path.resolve(spillBase);
-		const direct = path.resolve(ptr.ptr);
-		if (direct.startsWith(`${hostRoot}${path.sep}`)) {
-			candidate = direct;
-		} else {
-			candidate = path.resolve(hostRoot, ptr.ptr);
-			if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
-		}
-	} else {
-		return false;
-	}
+	const candidate = resolveReadableSpillPath(ptr, opts);
+	if (!candidate) return false;
 
 	try {
 		const st = statSync(candidate);
@@ -382,5 +393,28 @@ export function verifyExistingSpillReadable(
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+export function readSpillTextIfReadable(
+	ptr: CtxPtrRecord,
+	opts: {
+		readonly spillDir?: string;
+		readonly displayDir?: string;
+		readonly maxReadBytes?: number;
+	} = {},
+): string | null {
+	const candidate = resolveReadableSpillPath(ptr, opts);
+	if (!candidate) return null;
+	const maxReadBytes = opts.maxReadBytes ?? 8 * 1024 * 1024;
+	try {
+		const st = statSync(candidate);
+		if (!st.isFile()) return null;
+		if (st.size > maxReadBytes) return null;
+		accessSync(candidate, fsConstants.R_OK);
+		if (ptr.bytes > 0 && st.size !== ptr.bytes) return null;
+		return readFileSync(candidate, "utf8");
+	} catch {
+		return null;
 	}
 }
