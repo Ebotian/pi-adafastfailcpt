@@ -48,6 +48,8 @@ export interface AdmitToolOutput {
 	readonly text: string;
 	readonly ctxPtr: CtxPtrRecord | null;
 	readonly writtenHostPath: string | null;
+	readonly spillFailed?: boolean;
+	readonly spillError?: string;
 	readonly budgetBytes: number;
 	readonly effectiveEntropy: number;
 	readonly gzRatio: number;
@@ -195,25 +197,44 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 		12,
 		input.extraAnchorPatterns ?? [],
 	);
-	const { record, headerLine, writtenHostPath } = buildCtxPtrRecord({
-		rawData: rawBuf,
-		turnIndex: input.turnIndex,
-		callId: input.callId,
-		...(input.spillDir ? { spillDir: input.spillDir } : {}),
-		...(input.displayDir ? { displayDir: input.displayDir } : {}),
-		...(input.sessionId ? { sessionId: input.sessionId } : {}),
-		...(input.flat !== undefined ? { flat: input.flat } : {}),
-		estTok: Math.ceil(input.rawText.length * rho),
-		gzRatio,
-		uniqLineRatio,
-		entropy: effectiveEntropy,
-		exitCode: input.exitCode ?? 0,
-		...(input.cmdSig ? { cmdSig: input.cmdSig } : {}),
-		anchors,
-		...(input.skipDiskWrite !== undefined
-			? { skipDiskWrite: input.skipDiskWrite }
-			: {}),
-	});
+	const { record, headerLine, writtenHostPath, status, error } =
+		buildCtxPtrRecord({
+			rawData: rawBuf,
+			turnIndex: input.turnIndex,
+			callId: input.callId,
+			...(input.spillDir ? { spillDir: input.spillDir } : {}),
+			...(input.displayDir ? { displayDir: input.displayDir } : {}),
+			...(input.sessionId ? { sessionId: input.sessionId } : {}),
+			...(input.flat !== undefined ? { flat: input.flat } : {}),
+			estTok: Math.ceil(input.rawText.length * rho),
+			gzRatio,
+			uniqLineRatio,
+			entropy: effectiveEntropy,
+			exitCode: input.exitCode ?? 0,
+			...(input.cmdSig ? { cmdSig: input.cmdSig } : {}),
+			anchors,
+			...(input.skipDiskWrite !== undefined
+				? { skipDiskWrite: input.skipDiskWrite }
+				: {}),
+		});
+
+	if (status === "failed") {
+		return {
+			spilled: false,
+			folded: false,
+			bypassed: false,
+			text: input.rawText,
+			ctxPtr: null,
+			writtenHostPath: null,
+			spillFailed: true,
+			...(error ? { spillError: error } : {}),
+			budgetBytes,
+			effectiveEntropy,
+			gzRatio,
+			uniqLineRatio,
+			kv_reprefill_tok: 0,
+		};
+	}
 
 	const shouldFold =
 		gzRatio < LOW_GZ_THRESHOLD || uniqLineRatio < LOW_UNIQ_THRESHOLD;

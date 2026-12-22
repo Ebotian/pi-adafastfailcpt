@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+	type AssistantContentBlockLike,
 	buildStateAnchor,
 	type ProjectedEntryLike,
 	planTurnBoundary,
@@ -30,7 +31,7 @@ function makeAssistant(
 		args?: Record<string, unknown>;
 	},
 ): ProjectedEntryLike {
-	const content: Array<Record<string, unknown>> = [];
+	const content: AssistantContentBlockLike[] = [];
 	if (opts.thinking)
 		content.push({ type: "thinking", thinking: opts.thinking });
 	if (opts.text) content.push({ type: "text", text: opts.text });

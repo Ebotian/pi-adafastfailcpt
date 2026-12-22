@@ -2,11 +2,21 @@
 // and canonical CtxPtr construction.
 // Zero internal module imports.
 
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	linkSync,
+	mkdirSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 let tmpCounter = 0;
+let spillSeq = 0;
+
+export type SpillStatus = "written" | "simulated" | "failed";
 
 export const CTX_PTR_MARKER = '"ctx_ptr":true';
 
@@ -50,11 +60,19 @@ export function resolveSpillPaths(opts: {
 	readonly callId: string;
 	readonly ext?: string;
 	readonly flat?: boolean;
+	readonly uniqueSuffix?: string;
 }): SpillPaths {
 	const safeTurn = Math.max(0, Math.trunc(opts.turnIndex));
 	const safeCall = sanitizeToken(opts.callId);
+	const idHash = createHash("sha256")
+		.update(opts.callId)
+		.digest("hex")
+		.slice(0, 8);
 	const safeExt = sanitizeToken(opts.ext ?? "log");
-	const fileName = `t${safeTurn}_${safeCall}.${safeExt}`;
+	const safeSuffix = opts.uniqueSuffix ? sanitizeToken(opts.uniqueSuffix) : "";
+	const fileName = safeSuffix
+		? `t${safeTurn}_${safeCall}_${idHash}_${safeSuffix}.${safeExt}`
+		: `t${safeTurn}_${safeCall}_${idHash}.${safeExt}`;
 
 	const trimmedSession = opts.sessionId?.trim() ?? "";
 	const safeSession =
@@ -98,13 +116,51 @@ export function resolveSpillPaths(opts: {
 export function atomicSpillBytes(
 	filePath: string,
 	data: Buffer | string,
+	opts?: { readonly exclusive?: boolean },
 ): void {
 	const dir = path.dirname(filePath);
 	mkdirSync(dir, { recursive: true });
 	tmpCounter += 1;
-	const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${tmpCounter}`;
-	writeFileSync(tmp, data);
-	renameSync(tmp, filePath);
+	const nonce = randomBytes(2).toString("hex");
+	const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${tmpCounter}-${nonce}`;
+	writeFileSync(tmp, data, { flag: "wx" });
+	try {
+		if (opts?.exclusive === true) {
+			try {
+				linkSync(tmp, filePath);
+				unlinkSync(tmp);
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException)?.code;
+				if (code === "EEXIST") {
+					throw err;
+				}
+				if (
+					code === "EXDEV" ||
+					code === "EPERM" ||
+					code === "ENOTSUP" ||
+					code === "ENOSYS"
+				) {
+					renameSync(tmp, filePath);
+				} else {
+					throw err;
+				}
+			}
+		} else {
+			renameSync(tmp, filePath);
+		}
+	} catch (err) {
+		try {
+			unlinkSync(tmp);
+		} catch {
+			// Ignore cleanup errors.
+		}
+		throw err;
+	}
+}
+
+function makeSpillUniqueSuffix(): string {
+	spillSeq += 1;
+	return `${process.pid.toString(36)}${spillSeq.toString(36)}${randomBytes(3).toString("hex")}`;
 }
 
 export function buildCtxPtrRecord(opts: {
@@ -115,6 +171,7 @@ export function buildCtxPtrRecord(opts: {
 	readonly displayDir?: string;
 	readonly sessionId?: string;
 	readonly flat?: boolean;
+	readonly uniqueSuffix?: string;
 	readonly estTok: number;
 	readonly gzRatio: number;
 	readonly uniqLineRatio: number;
@@ -127,27 +184,66 @@ export function buildCtxPtrRecord(opts: {
 	readonly record: CtxPtrRecord;
 	readonly headerLine: string;
 	readonly writtenHostPath: string | null;
+	readonly status: SpillStatus;
+	readonly error?: string;
 } {
 	const rawBuf =
 		typeof opts.rawData === "string"
 			? Buffer.from(opts.rawData, "utf8")
 			: opts.rawData;
-	const paths = resolveSpillPaths({
+
+	let paths = resolveSpillPaths({
 		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
 		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
 		...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+		...(opts.uniqueSuffix ? { uniqueSuffix: opts.uniqueSuffix } : {}),
 		turnIndex: opts.turnIndex,
 		callId: opts.callId,
 	});
 
 	let writtenHostPath: string | null = null;
-	if (!opts.skipDiskWrite && paths.hostPath) {
-		try {
-			atomicSpillBytes(paths.hostPath, rawBuf);
-			writtenHostPath = paths.hostPath;
-		} catch {
-			writtenHostPath = null;
+	let status: SpillStatus;
+	let error: string | undefined;
+
+	if (opts.skipDiskWrite === true) {
+		status = "simulated";
+	} else if (!opts.spillDir?.trim()) {
+		status = "failed";
+		error = "missing spillDir";
+	} else {
+		status = "failed";
+		for (let attempt = 0; attempt < 4; attempt += 1) {
+			const suffix =
+				attempt === 0 && opts.uniqueSuffix
+					? opts.uniqueSuffix
+					: makeSpillUniqueSuffix();
+			paths = resolveSpillPaths({
+				spillDir: opts.spillDir,
+				...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+				uniqueSuffix: suffix,
+				turnIndex: opts.turnIndex,
+				callId: opts.callId,
+			});
+			if (!paths.hostPath) {
+				error = "missing host spill path";
+				break;
+			}
+			try {
+				atomicSpillBytes(paths.hostPath, rawBuf, { exclusive: true });
+				writtenHostPath = paths.hostPath;
+				status = "written";
+				error = undefined;
+				break;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException)?.code;
+				error = err instanceof Error ? err.message : String(err);
+				if (code !== "EEXIST") {
+					break;
+				}
+			}
 		}
 	}
 
@@ -170,5 +266,7 @@ export function buildCtxPtrRecord(opts: {
 		record,
 		headerLine: JSON.stringify(record),
 		writtenHostPath,
+		status,
+		...(error !== undefined ? { error } : {}),
 	};
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	ctxSnrPlugin,
 	handleToolResult,
@@ -10,7 +11,10 @@ import {
 	readModelContext,
 } from "../src/extensions/ctx_snr_plugin.ts";
 
-const PKG_ROOT = path.resolve(import.meta.dir, "..");
+const PKG_ROOT = path.resolve(
+	path.dirname(fileURLToPath(import.meta.url)),
+	"..",
+);
 
 function createMockPi(flagOverrides: Record<string, boolean | string> = {}) {
 	const handlers = new Map<

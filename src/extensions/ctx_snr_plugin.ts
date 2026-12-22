@@ -2,6 +2,7 @@
 // hysteresis epoch compaction, and opt-in NL recovery.
 // Module deps: mod.config, mod.admission, mod.epoch ONLY (NO mod.telemetry or mod.spill!).
 
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -31,6 +32,9 @@ export interface PiExtensionContextLike {
 	readonly cwd?: string;
 	readonly hasUI?: boolean;
 	readonly mode?: string;
+	readonly sessionManager?: {
+		readonly getSessionId?: () => string | undefined;
+	};
 	readonly getContextUsage?: () => {
 		readonly tokens: number | null;
 		readonly contextWindow: number;
@@ -94,13 +98,36 @@ export interface CtxPluginState {
 	turnIndex: number;
 	epoch: number;
 	sessionStartMs: number;
+	sessionId: string;
 	currentModel: ModelMetadataLike | undefined;
 	config: RuntimeConfig;
 	telemetryState: TelemetryState | undefined;
 	nlState: NlWrapupState;
 	prevPromptTok: number;
+	pendingDeltaChars: number;
 	accChars: number;
+	telemetryBaselineValid: boolean;
 	readonly cmdSigByCallId: Map<string, string>;
+}
+
+const MAX_CMD_SIG_ENTRIES = 256;
+
+function makeInstanceSessionId(): string {
+	return `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
+}
+
+function resolveSessionId(
+	ctx: PiExtensionContextLike | undefined,
+	state: CtxPluginState,
+): string {
+	const raw = ctx?.sessionManager?.getSessionId?.();
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (trimmed.length > 0) {
+			state.sessionId = trimmed;
+		}
+	}
+	return state.sessionId;
 }
 
 function parseOptionalNumberFlag(
@@ -173,12 +200,13 @@ export function handleToolResult(
 			readonly structuredContent?: Record<string, unknown>;
 	  }
 	| undefined {
+	// Always consume & delete the stored command signature before any early return.
+	const cmdSig = state.cmdSigByCallId.get(event.toolCallId) ?? "";
+	state.cmdSigByCallId.delete(event.toolCallId);
+
 	if (event.parentToolCallId !== undefined) return undefined;
-	const textParts = event.content.filter((p) => p.type === "text");
-	if (textParts.length === 0) return undefined;
-	const combined = textParts
-		.map((p) => (typeof p.text === "string" ? p.text : ""))
-		.join("\n");
+	const hasText = event.content.some((p) => p.type === "text");
+	if (!hasText) return undefined;
 
 	const model = readModelContext(ctx, state.currentModel);
 	if (model) {
@@ -207,10 +235,7 @@ export function handleToolResult(
 			? Math.min(1, Math.max(0, estTok / state.config.ctx.contextWindow))
 			: 0;
 
-	const cmdSig = state.cmdSigByCallId.get(event.toolCallId) ?? "";
-	state.cmdSigByCallId.delete(event.toolCallId);
-	state.accChars += combined.length;
-
+	const sessionId = resolveSessionId(ctx, state);
 	const rawStructured = event.structuredContent;
 	const exitCode =
 		typeof rawStructured?.exit_code === "number"
@@ -219,18 +244,67 @@ export function handleToolResult(
 				? 1
 				: 0;
 
+	const hasNonText = event.content.some((p) => p.type !== "text");
+	if (hasNonText) {
+		let spilledAny = false;
+		const nextContent: Record<string, unknown>[] = [];
+		for (let idx = 0; idx < event.content.length; idx += 1) {
+			const part = event.content[idx];
+			if (!part) continue;
+			if (part.type !== "text" || typeof part.text !== "string") {
+				nextContent.push({ ...part });
+				continue;
+			}
+			const admitted = admitToolOutput({
+				rawText: part.text,
+				turnIndex: state.turnIndex,
+				callId: `${event.toolCallId}_b${idx}`,
+				policy: state.config.ctx,
+				occupancy,
+				...(state.telemetryState
+					? { rhoHat: state.telemetryState.rhoHat }
+					: {}),
+				exitCode,
+				cmdSig,
+				sessionId,
+				...(state.config.spillDir ? { spillDir: state.config.spillDir } : {}),
+				...(state.config.displaySpillDir
+					? { displayDir: state.config.displaySpillDir }
+					: {}),
+				extraAnchorPatterns: state.config.extraAnchorPatterns,
+			});
+			if (admitted.spilled) {
+				spilledAny = true;
+				nextContent.push({ ...part, text: admitted.text });
+			} else {
+				nextContent.push({ ...part });
+			}
+		}
+		if (!spilledAny) return undefined;
+		return {
+			content: nextContent,
+			...(event.details !== undefined ? { details: event.details } : {}),
+			...(rawStructured !== undefined
+				? { structuredContent: rawStructured }
+				: {}),
+		};
+	}
+
+	const combined = event.content
+		.filter((p) => p.type === "text")
+		.map((p) => (typeof p.text === "string" ? p.text : ""))
+		.join("\n");
+
 	const admitted = admitToolOutput({
 		rawText: combined,
 		turnIndex: state.turnIndex,
 		callId: event.toolCallId,
-		...(event.parentToolCallId !== undefined
-			? { parentToolCallId: event.parentToolCallId }
-			: {}),
 		policy: state.config.ctx,
 		occupancy,
 		...(state.telemetryState ? { rhoHat: state.telemetryState.rhoHat } : {}),
 		exitCode,
 		cmdSig,
+		sessionId,
 		...(state.config.spillDir ? { spillDir: state.config.spillDir } : {}),
 		...(state.config.displaySpillDir
 			? { displayDir: state.config.displaySpillDir }
@@ -239,13 +313,12 @@ export function handleToolResult(
 	});
 	if (!admitted.spilled) return undefined;
 
-	const nonText = event.content.filter((p) => p.type !== "text");
 	const nextStructured =
 		rawStructured && typeof rawStructured.output === "string"
 			? { ...rawStructured, output: admitted.text }
 			: rawStructured;
 	return {
-		content: [{ type: "text", text: admitted.text }, ...nonText],
+		content: [{ type: "text", text: admitted.text }],
 		...(event.details !== undefined ? { details: event.details } : {}),
 		...(nextStructured !== undefined
 			? { structuredContent: nextStructured }
@@ -264,6 +337,9 @@ export function handleTurnEnd(
 	  }
 	| undefined {
 	if (event.outcome === "aborted" || event.outcome === "error") {
+		state.telemetryBaselineValid = false;
+		state.pendingDeltaChars = 0;
+		state.accChars = 0;
 		return undefined;
 	}
 
@@ -271,6 +347,7 @@ export function handleTurnEnd(
 	if (model) {
 		state.currentModel = model;
 	}
+	const sessionId = resolveSessionId(ctx, state);
 
 	const usage = event.message.usage;
 	const promptTok = usage
@@ -282,13 +359,16 @@ export function handleTurnEnd(
 			? Math.min(1, Math.max(0, usage.cacheRead / promptTok))
 			: undefined;
 
+	// Causal pairing: current promptTok reflects turn k-1's post-admission toolResults.
 	const deltaTok =
-		state.prevPromptTok > 0 && promptTok > state.prevPromptTok
+		state.telemetryBaselineValid &&
+		state.prevPromptTok > 0 &&
+		promptTok > state.prevPromptTok
 			? promptTok - state.prevPromptTok
 			: undefined;
 	const deltaChars =
-		deltaTok !== undefined && state.accChars >= 100
-			? state.accChars
+		deltaTok !== undefined && state.pendingDeltaChars >= 100
+			? state.pendingDeltaChars
 			: undefined;
 
 	let turnToolChars = 0;
@@ -322,6 +402,7 @@ export function handleTurnEnd(
 		...(state.config.displaySpillDir
 			? { displayDir: state.config.displaySpillDir }
 			: {}),
+		sessionId,
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 		willContinue,
 	});
@@ -329,7 +410,14 @@ export function handleTurnEnd(
 	state.telemetryState = plan.telemetryState;
 	state.nlState = plan.wrapupDecision.state;
 	state.prevPromptTok = promptTok + outputTok;
-	state.accChars = 0;
+	const cleanContinuation =
+		promptTok > 0 &&
+		!plan.compactionPlan.triggered &&
+		plan.draftEntries.length === 0 &&
+		event.toolResults.length > 0;
+	state.pendingDeltaChars = cleanContinuation ? turnToolChars : 0;
+	state.accChars = state.pendingDeltaChars;
+	state.telemetryBaselineValid = cleanContinuation;
 	if (plan.compactionPlan.triggered) {
 		state.epoch = plan.compactionPlan.epoch;
 	}
@@ -389,12 +477,15 @@ export function ctxSnrPlugin(
 		turnIndex: 0,
 		epoch: 0,
 		sessionStartMs: Date.now(),
+		sessionId: makeInstanceSessionId(),
 		currentModel: initialConfig?.model,
 		config: buildConfig(initialConfig?.model, initialConfig),
 		telemetryState: undefined,
 		nlState: { phase: "ACTIVE", incidentRecoveries: 0 },
 		prevPromptTok: 0,
+		pendingDeltaChars: 0,
 		accChars: 0,
+		telemetryBaselineValid: false,
 		cmdSigByCallId: new Map(),
 	};
 
@@ -416,10 +507,14 @@ export function ctxSnrPlugin(
 		state.turnIndex = 0;
 		state.epoch = 0;
 		state.sessionStartMs = Date.now();
+		state.sessionId = makeInstanceSessionId();
+		resolveSessionId(ctx, state);
 		state.telemetryState = undefined;
 		state.nlState = { phase: "ACTIVE", incidentRecoveries: 0 };
 		state.prevPromptTok = 0;
+		state.pendingDeltaChars = 0;
 		state.accChars = 0;
+		state.telemetryBaselineValid = false;
 		state.cmdSigByCallId.clear();
 		state.currentModel = readModelContext(ctx, initialConfig?.model);
 		state.config = buildConfig(state.currentModel, initialConfig);
@@ -430,6 +525,9 @@ export function ctxSnrPlugin(
 		const ev = event as { model?: ModelMetadataLike };
 		const nextModel = ev.model ?? readModelContext(ctx, state.currentModel);
 		state.currentModel = nextModel;
+		state.telemetryBaselineValid = false;
+		state.pendingDeltaChars = 0;
+		state.accChars = 0;
 		state.config = buildConfig(nextModel, {
 			...initialConfig,
 			pressure: state.config.pressure,
@@ -444,6 +542,14 @@ export function ctxSnrPlugin(
 		persistState("model_select");
 	});
 
+	// Read-only hook: invalidate causal delta baseline on user interjection.
+	pi.on("input", () => {
+		state.telemetryBaselineValid = false;
+		state.pendingDeltaChars = 0;
+		state.accChars = 0;
+		return undefined;
+	});
+
 	pi.on("turn_start", (event) => {
 		const ev = event as { turnIndex?: number };
 		state.turnIndex = ev.turnIndex ?? state.turnIndex;
@@ -452,8 +558,10 @@ export function ctxSnrPlugin(
 	pi.on("tool_call", (event) => {
 		const ev = event as {
 			toolCallId?: string;
+			parentToolCallId?: string;
 			input?: Record<string, unknown>;
 		};
+		if (ev.parentToolCallId !== undefined) return undefined;
 		const input = ev.input;
 		if (!input || !ev.toolCallId) return undefined;
 		const rawSig =
@@ -465,6 +573,15 @@ export function ctxSnrPlugin(
 						? input.code.slice(0, 120)
 						: "";
 		if (rawSig) {
+			if (
+				!state.cmdSigByCallId.has(ev.toolCallId) &&
+				state.cmdSigByCallId.size >= MAX_CMD_SIG_ENTRIES
+			) {
+				const oldestKey = state.cmdSigByCallId.keys().next().value;
+				if (oldestKey !== undefined) {
+					state.cmdSigByCallId.delete(oldestKey);
+				}
+			}
 			state.cmdSigByCallId.set(ev.toolCallId, rawSig);
 		}
 		return undefined;

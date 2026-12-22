@@ -7,15 +7,15 @@ Zero runtime dependencies · pure `node:*` APIs · compatible with Node/jiti and
 ## Features
 
 - **Adaptive Context-SNR Compaction (`src/extensions/ctx_snr_plugin.ts`)**
-  - **Fast-timescale admission (`tool_result`)**: continuous occupancy-entropy Pass-by-Pointer budget `B_admit(W, u, H, p)` with sub-linear `sqrt(W)` cap (`<= 64 KiB`), RLE/error-hoisting folding, UTF-8 safe head/tail slicing, crash-atomic spill (`rename(2)`), nested `codemode` bypass, and **0 KV re-prefill**.
-  - **Slow-timescale hysteresis compaction (`turn_end`)**: `(s, S)`-inspired band `[u_low, u_high]` derived from `ctx.model.contextWindow`, `ctx.model.cost`, and one dimensionless knob `--ctx-pressure`, ACT-R-inspired retention utility ranking preserving 100% of user turns and `toolCall` action spine, plus deterministic `<= 400` tok `StateAnchor`.
-  - **Online telemetry & protocol safety**: log-space EWMA tokenizer density `rho_hat` and `ctx.model.compat` guard preventing historical thinking edits on signature/reasoning-required providers (e.g. DeepSeek, Anthropic, Google).
-  - **Generalized NL recovery**: intercepts `stopReason === "length"` and empty `{}` required-arg tool calls (`max_recoveries = 1`); emits deadline wrap-up cues only when an explicit deadline is configured.
+  - **Fast-timescale admission (`tool_result`)**: continuous occupancy-entropy Pass-by-Pointer budget `B_admit(W, u, H, p)` with sub-linear `sqrt(W)` cap (`<= 64 KiB`), RLE/error-hoisting folding, UTF-8 safe head/tail slicing, crash-atomic collision-proof spill (`rename(2)` / exclusive `link(2)`), fail-closed error handling, in-place mixed text+image block preservation, nested `codemode` bypass, and **structural 0 KV prefix mutation** (`kv_reprefill_tok: 0` reflects append-only `tool_result` filtering without modifying prior prefix messages, not an on-wire provider cache measurement).
+  - **Slow-timescale hysteresis compaction (`turn_end`)**: `(s, S)`-inspired band `[u_low, u_high]` derived from `ctx.model.contextWindow`, `ctx.model.cost`, and one dimensionless knob `--ctx-pressure` (with window-proportional `minReclaimTok` floor for short windows), ACT-R-inspired retention utility ranking preserving 100% of user turns, `toolCall` action spine, and non-text blocks, plus call-correlated `<= 400` tok `StateAnchor`.
+  - **Online telemetry & protocol safety**: causal turn-lagged log-space EWMA tokenizer density `rho_hat` (with baseline invalidation on compaction, model switch, user input, and error/abort) and `ctx.model.compat` guard preventing historical thinking edits on signature/reasoning-required providers (e.g. DeepSeek, Anthropic, Google).
+  - **Generalized NL recovery**: intercepts `stopReason === "length"` and empty `{}` required-arg tool calls (`max_recoveries = 1`); emits deadline wrap-up cues only when an explicit deadline is configured (using smooth `min(90s, 0.2 * deadline)` offset for short budgets).
 
 - **Survival-Hazard Fail-Fast Watchdog (`src/extensions/fail_fast_plugin.ts`)**
-  - Decorates Pi's native `createLocalBashOperations` via streaming `onData` without reimplementing shell spawn.
+  - Decorates Pi's native `createLocalBashOperations` via streaming `onData` without reimplementing shell spawn, inheriting `shellPath` and `shellCommandPrefix` from `pi.getSettings()` (or explicit `FailFastPluginOptions`).
   - Combines a bounded 64-slot Φ-accrual silence detector with an online asymmetric pinball-loss Weibull wall hazard per command family (`<= 32` families), keeping active long builds alive while catching silent hangs.
-  - Emits non-blocking `ctx.ui.setStatus` notices in TUI/RPC modes, structured `exit_code: 124` timeout receipts (`tail <= 2048 B` + disk spill pointer), and patches/summarizes `codemode` script timeouts.
+  - Emits non-blocking `ctx.ui.setStatus` notices in TUI/RPC modes, structured `exit_code: 124` timeout receipts on actual timeout/watchdog termination (leaving normal `exit 124` untouched by default) with rolling tail capture (`tail <= 2048 B` post-UTF-8-decode + disk spill pointer + truncation metadata), and patches/summarizes `codemode` script timeouts.
 
 ## Install
 
@@ -68,11 +68,13 @@ L3  src/extensions/   ctx_snr_plugin.ts, fail_fast_plugin.ts    (-> L0/L2 only)
 
 ### Coexistence with `pi-cache-optimizer`
 
-`ctx_snr_plugin` hooks only `session_start`, `model_select`, `turn_start`, `tool_call`, `tool_result`, and `turn_end`. It does not touch `before_provider_request`, `before_provider_headers`, `before_agent_start`, or `cache_warming_decision`.
+`ctx_snr_plugin` hooks only `session_start`, `model_select`, `input` (read-only baseline reset), `turn_start`, `tool_call`, `tool_result`, and `turn_end`. It does not touch `before_provider_request`, `before_provider_headers`, `before_agent_start`, or `cache_warming_decision`.
 
 ## Programmatic API
 
-Downstream adapters (custom sandboxes, benchmark harnesses, containers) can import the core engines directly with custom `pressure`, `strictness`, `hardCaps`, `extraAnchorPatterns`, and `spillDir` / `displayDir`:
+Compiled JavaScript (`dist/*.js`) and TypeScript declarations (`dist/*.d.ts`) are exported for native Node ESM, Bun, and TypeScript consumers (`"."`, `"./ctx-snr"`, `"./fail-fast"`), while `pi.extensions` continues to expose the TypeScript entrypoints for Pi's extension loader.
+
+Downstream adapters (custom sandboxes, benchmark harnesses, containers) can import the core engines directly with custom `pressure`, `strictness`, `hardCaps`, `shellPath`, `commandPrefix`, `extraAnchorPatterns`, and `spillDir` / `displayDir`:
 
 ```ts
 import {
@@ -87,7 +89,9 @@ import {
 ## Development
 
 ```bash
-bun run check        # Biome lint + strict 4-layer DAG check + tests + npm pack dry-run
+bun run check        # Biome lint + strict 4-layer DAG + typecheck + tests + build + pack dry-run
+bun run typecheck    # Verify src/ (node-only) and tests/scripts (node+bun) with tsc
+bun run build        # Emit dist/*.js and dist/*.d.ts for native Node ESM consumers
 bun test tests/      # Portable unit & subprocess integration tests
 bun run check:dag    # Verifies acyclic layers, zero Bun globals in src/, zero host leaks
 ```

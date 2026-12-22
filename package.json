@@ -24,15 +24,25 @@
 		"url": "https://github.com/Ebotian/pi-adafastfailcpt/issues"
 	},
 	"files": [
+		"dist",
 		"src",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE"
 	],
 	"exports": {
-		".": "./src/index.ts",
-		"./ctx-snr": "./src/extensions/ctx_snr_plugin.ts",
-		"./fail-fast": "./src/extensions/fail_fast_plugin.ts"
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./ctx-snr": {
+			"types": "./dist/extensions/ctx_snr_plugin.d.ts",
+			"default": "./dist/extensions/ctx_snr_plugin.js"
+		},
+		"./fail-fast": {
+			"types": "./dist/extensions/fail_fast_plugin.d.ts",
+			"default": "./dist/extensions/fail_fast_plugin.js"
+		}
 	},
 	"pi": {
 		"extensions": [
@@ -44,11 +54,20 @@
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*"
 	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.0",
+		"@types/bun": "^1.2.0",
+		"@types/node": "^22.0.0",
+		"typescript": "^5.8.0"
+	},
 	"scripts": {
+		"build": "rm -rf dist && bunx tsc -p tsconfig.build.json",
+		"typecheck": "bunx tsc --noEmit && bunx tsc -p tsconfig.build.json --noEmit",
+		"prepack": "bun run build",
 		"test": "bun test tests/",
 		"lint": "bunx @biomejs/biome check .",
 		"check:dag": "bun scripts/check_dag.ts",
-		"check:pack": "npm pack --dry-run",
-		"check": "bun run lint && bun run check:dag && bun run test && bun run check:pack"
+		"check:pack": "bun run build && npm pack --dry-run",
+		"check": "bun run lint && bun run check:dag && bun run typecheck && bun run test && bun run check:pack"
 	}
 }

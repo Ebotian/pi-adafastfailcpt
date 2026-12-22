@@ -194,10 +194,12 @@ export function computeDynamicBand(
 		pressure,
 	});
 	const bandTokens = (policy.uHigh - policy.uLow) * policy.contextWindow;
+	const minFloor = Math.max(256, Math.min(12_000, bandTokens * 0.35));
+	const maxCap = Math.max(minFloor, Math.min(80_000, bandTokens * 0.6));
 	const minReclaimTok = Math.round(
 		Math.min(
-			Math.max(12_000, bandTokens * 0.6),
-			Math.max(12_000, policy.minReclaimTok * nextState.switchingCostFactor),
+			maxCap,
+			Math.max(minFloor, policy.minReclaimTok * nextState.switchingCostFactor),
 		),
 	);
 	const allowPruneThinking = canPruneHistoryThinking(model, forcePruneThinking);

@@ -2,6 +2,7 @@
 // structured receipts, and codemode deadline guard.
 // Module deps: mod.spill, mod.hazard ONLY (NO import from mod.config or mod.entropy!).
 
+import { randomBytes } from "node:crypto";
 import {
 	atomicSpillBytes,
 	getDefaultSpillDir,
@@ -51,6 +52,10 @@ export interface ProgramTimeoutReceipt {
 	readonly elapsed_ms: number;
 	readonly tail: string;
 	readonly ptr: string | null;
+	readonly output_truncated?: boolean;
+	readonly captured_bytes?: number;
+	readonly total_bytes?: number;
+	readonly truncated_head_bytes?: number;
 }
 
 export interface LivenessEvent {
@@ -72,6 +77,8 @@ export interface WatchdogWrapOptions {
 	readonly spillDir?: string;
 	readonly displayDir?: string;
 	readonly sessionId?: string;
+	readonly getSessionId?: () => string | undefined;
+	readonly treatExitCode124AsTimeout?: boolean;
 	readonly flat?: boolean;
 	readonly getTurnIndex?: () => number;
 	readonly getConfig?: () => {
@@ -79,6 +86,7 @@ export interface WatchdogWrapOptions {
 		readonly hardCaps?: HardCaps;
 		readonly spillDir?: string;
 		readonly displayDir?: string;
+		readonly sessionId?: string;
 	};
 	readonly tickIntervalMs?: number;
 	readonly tailMaxBytes?: number;
@@ -93,14 +101,76 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+interface RollingTailBuffer {
+	push: (chunk: Buffer) => void;
+	toBuffer: () => Buffer;
+	capturedBytes: () => number;
+	totalBytes: () => number;
+}
+
+function createRollingTailBuffer(maxBytes: number): RollingTailBuffer {
+	const cap = Math.max(0, Math.trunc(maxBytes));
+	const chunks: Buffer[] = [];
+	let storedBytes = 0;
+	let totalSeenBytes = 0;
+
+	return {
+		push: (chunk: Buffer) => {
+			if (chunk.length === 0) return;
+			totalSeenBytes += chunk.length;
+			if (cap === 0) return;
+			if (chunk.length >= cap) {
+				chunks.length = 0;
+				chunks.push(Buffer.from(chunk.subarray(chunk.length - cap)));
+				storedBytes = cap;
+				return;
+			}
+			chunks.push(Buffer.from(chunk));
+			storedBytes += chunk.length;
+			while (storedBytes > cap && chunks.length > 0) {
+				const excess = storedBytes - cap;
+				const first = chunks[0];
+				if (!first) break;
+				if (first.length <= excess) {
+					chunks.shift();
+					storedBytes -= first.length;
+				} else {
+					chunks[0] = first.subarray(excess);
+					storedBytes -= excess;
+				}
+			}
+		},
+		toBuffer: () =>
+			chunks.length === 0
+				? Buffer.alloc(0)
+				: Buffer.concat(chunks, storedBytes),
+		capturedBytes: () => storedBytes,
+		totalBytes: () => totalSeenBytes,
+	};
+}
+
 function sliceUtf8Tail(raw: Buffer, maxBytes: number): string {
-	if (maxBytes <= 0) return "";
-	if (raw.length <= maxBytes) return raw.toString("utf8");
-	let start = raw.length - maxBytes;
+	if (maxBytes <= 0 || raw.length === 0) return "";
+	let start = raw.length <= maxBytes ? 0 : raw.length - maxBytes;
 	while (start < raw.length && ((raw[start] ?? 0) & 0xc0) === 0x80) {
 		start += 1;
 	}
-	return raw.subarray(start).toString("utf8");
+	const decoded = raw.subarray(start).toString("utf8");
+	if (Buffer.byteLength(decoded, "utf8") <= maxBytes) {
+		return decoded;
+	}
+	// Invalid UTF-8 bytes can expand to 3-byte U+FFFD replacement chars; trim from left.
+	const codepoints = Array.from(decoded);
+	let byteLen = 0;
+	let keepFrom = codepoints.length;
+	for (let i = codepoints.length - 1; i >= 0; i -= 1) {
+		const cp = codepoints[i] ?? "";
+		const cpBytes = Buffer.byteLength(cp, "utf8");
+		if (byteLen + cpBytes > maxBytes) break;
+		byteLen += cpBytes;
+		keepFrom = i;
+	}
+	return codepoints.slice(keepFrom).join("");
 }
 
 export function patchCodemodeOptions(
@@ -149,6 +219,9 @@ export function patchCodemodeOptions(
 export function formatTimeoutReceipt(opts: {
 	readonly elapsedMs: number;
 	readonly rawOutput: Buffer;
+	readonly tailOutput?: Buffer;
+	readonly totalBytes?: number;
+	readonly capturedBytes?: number;
 	readonly reason?: TerminationReason;
 	readonly spillDir?: string;
 	readonly displayDir?: string;
@@ -159,25 +232,38 @@ export function formatTimeoutReceipt(opts: {
 	readonly tailMaxBytes?: number;
 }): ProgramTimeoutReceipt {
 	const tailMax = opts.tailMaxBytes ?? PROGRAM_TIMEOUT_TAIL_BYTES;
-	const tail = sliceUtf8Tail(opts.rawOutput, tailMax);
+	const tailSource = opts.tailOutput ?? opts.rawOutput;
+	const tail = sliceUtf8Tail(tailSource, tailMax);
+	const totalBytes = opts.totalBytes ?? opts.rawOutput.length;
+	const capturedBytes = opts.capturedBytes ?? opts.rawOutput.length;
+	const truncatedHeadBytes = Math.max(0, totalBytes - capturedBytes);
 	let ptr: string | null = null;
 
-	if (opts.rawOutput.length > tailMax) {
+	if (totalBytes > tailMax && opts.rawOutput.length > 0) {
 		const effectiveSpillDir = opts.spillDir?.trim() || getDefaultSpillDir();
-		const paths = resolveSpillPaths({
-			spillDir: effectiveSpillDir,
-			...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
-			...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-			...(opts.flat !== undefined ? { flat: opts.flat } : {}),
-			turnIndex: opts.turnIndex ?? 0,
-			callId: opts.callId ?? `bash_${Date.now()}`,
-		});
-		if (paths.hostPath) {
+		const baseCallId = opts.callId ?? `bash_${Date.now()}`;
+		for (let attempt = 0; attempt < 4; attempt += 1) {
+			const suffix = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
+			const paths = resolveSpillPaths({
+				spillDir: effectiveSpillDir,
+				...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+				uniqueSuffix: suffix,
+				turnIndex: opts.turnIndex ?? 0,
+				callId: baseCallId,
+			});
+			if (!paths.hostPath) break;
 			try {
-				atomicSpillBytes(paths.hostPath, opts.rawOutput);
+				atomicSpillBytes(paths.hostPath, opts.rawOutput, { exclusive: true });
 				ptr = paths.displayPtr;
-			} catch {
+				break;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException)?.code;
 				ptr = null;
+				if (code !== "EEXIST") {
+					break;
+				}
 			}
 		}
 	}
@@ -190,6 +276,10 @@ export function formatTimeoutReceipt(opts: {
 		elapsed_ms: Math.max(0, Math.round(opts.elapsedMs)),
 		tail,
 		ptr,
+		output_truncated: truncatedHeadBytes > 0,
+		captured_bytes: capturedBytes,
+		total_bytes: totalBytes,
+		truncated_head_bytes: truncatedHeadBytes,
 	};
 }
 
@@ -296,20 +386,24 @@ export function wrapBashOperations(
 			const hardCaps = liveCfg?.hardCaps ?? opts.hardCaps ?? {};
 			const spillDir = liveCfg?.spillDir ?? opts.spillDir;
 			const displayDir = liveCfg?.displayDir ?? opts.displayDir;
+			const sessionId =
+				opts.getSessionId?.() ?? liveCfg?.sessionId ?? opts.sessionId;
 
-			// Respect explicit per-call timeout or optional hardCaps.defaultBashSec / maxBashSec.
-			let effectiveTimeout = execOptions.timeout;
+			// Respect explicit per-call timeout, else defaultBashSec, then clamp to maxBashSec if set.
+			let effectiveTimeout: number | undefined =
+				execOptions.timeout !== undefined &&
+				Number.isFinite(execOptions.timeout) &&
+				execOptions.timeout > 0
+					? Math.max(1, Math.trunc(execOptions.timeout))
+					: hardCaps.defaultBashSec !== undefined
+						? Math.max(1, Math.trunc(hardCaps.defaultBashSec))
+						: undefined;
 			if (hardCaps.maxBashSec !== undefined) {
-				const requested =
-					effectiveTimeout !== undefined &&
-					Number.isFinite(effectiveTimeout) &&
-					effectiveTimeout > 0
-						? effectiveTimeout
-						: (hardCaps.defaultBashSec ?? hardCaps.maxBashSec);
-				effectiveTimeout = Math.min(
-					Math.max(1, Math.trunc(requested)),
-					Math.max(1, Math.trunc(hardCaps.maxBashSec)),
-				);
+				const cap = Math.max(1, Math.trunc(hardCaps.maxBashSec));
+				effectiveTimeout =
+					effectiveTimeout !== undefined
+						? Math.min(effectiveTimeout, cap)
+						: cap;
 			}
 
 			const startedAtMs = nowFn();
@@ -328,21 +422,16 @@ export function wrapBashOperations(
 				once: true,
 			});
 
-			const capturedChunks: Buffer[] = [];
-			let capturedBytes = 0;
+			const captureRing = createRollingTailBuffer(maxCaptureBytes);
+			const tailRing = createRollingTailBuffer(tailMaxBytes);
 			const wrappedOnData = (chunk: Buffer): void => {
 				stream = recordChunkInterval(stream, nowFn());
 				if (currentPhase === "warn") {
 					currentPhase = "ok";
 					opts.onLiveness?.(null);
 				}
-				if (capturedBytes < maxCaptureBytes) {
-					const remaining = maxCaptureBytes - capturedBytes;
-					const slice =
-						chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-					capturedChunks.push(slice);
-					capturedBytes += slice.length;
-				}
+				captureRing.push(chunk);
+				tailRing.push(chunk);
 				execOptions.onData(chunk);
 			};
 
@@ -379,14 +468,18 @@ export function wrapBashOperations(
 			timer.unref?.();
 
 			const emitReceipt = (): { readonly exitCode: 124 } => {
-				const rawOutput = Buffer.concat(capturedChunks);
+				const rawOutput = captureRing.toBuffer();
+				const tailOutput = tailRing.toBuffer();
 				const receipt = formatTimeoutReceipt({
 					elapsedMs: nowFn() - startedAtMs,
 					rawOutput,
+					tailOutput,
+					capturedBytes: captureRing.capturedBytes(),
+					totalBytes: captureRing.totalBytes(),
 					reason: terminationReason === "none" ? "hard_cap" : terminationReason,
 					...(spillDir ? { spillDir } : {}),
 					...(displayDir ? { displayDir } : {}),
-					...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+					...(sessionId ? { sessionId } : {}),
 					...(opts.flat !== undefined ? { flat: opts.flat } : {}),
 					turnIndex: opts.getTurnIndex?.() ?? 0,
 					callId: `bash_${Math.round(startedAtMs)}`,
@@ -411,7 +504,10 @@ export function wrapBashOperations(
 				if (callerAborted) {
 					throw new Error("aborted");
 				}
-				if (watchdogTerminated || result.exitCode === 124) {
+				if (
+					watchdogTerminated ||
+					(opts.treatExitCode124AsTimeout === true && result.exitCode === 124)
+				) {
 					return emitReceipt();
 				}
 

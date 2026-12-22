@@ -185,7 +185,20 @@ describe("ctx_policy", () => {
 				turnIndex: 3,
 				callId: "call/7",
 			});
-			expect(paths.displayPtr).toBe(path.join(tmpDir, "t3_call_7.log"));
+			expect(paths.displayPtr).toStartWith(path.join(tmpDir, "t3_call_7_"));
+			expect(paths.displayPtr).toEndWith(".log");
+
+			const pColon = resolveSpillPaths({
+				spillDir: tmpDir,
+				turnIndex: 3,
+				callId: "a:b",
+			});
+			const pSlash = resolveSpillPaths({
+				spillDir: tmpDir,
+				turnIndex: 3,
+				callId: "a/b",
+			});
+			expect(pColon.displayPtr).not.toBe(pSlash.displayPtr);
 
 			const mapped = resolveSpillPaths({
 				spillDir: tmpDir,
@@ -193,14 +206,15 @@ describe("ctx_policy", () => {
 				turnIndex: 4,
 				callId: "c8",
 			});
-			expect(mapped.displayPtr).toBe("/custom/out/t4_c8.log");
+			expect(mapped.displayPtr).toStartWith("/custom/out/t4_c8_");
+			expect(mapped.displayPtr).toEndWith(".log");
 
 			const target = path.join(tmpDir, "direct.log");
 			atomicSpillBytes(target, "hello atomic");
 			expect(readFileSync(target, "utf8")).toBe("hello atomic");
 			expect(readdirSync(tmpDir).some((f) => f.includes(".tmp-"))).toBe(false);
 
-			const { record, writtenHostPath } = buildCtxPtrRecord({
+			const { record, writtenHostPath, status } = buildCtxPtrRecord({
 				rawData: rep,
 				turnIndex: 5,
 				callId: "c9",
@@ -211,12 +225,14 @@ describe("ctx_policy", () => {
 				entropy: h,
 				anchors,
 			});
+			expect(status).toBe("written");
 			expect(writtenHostPath).not.toBeNull();
 			expect(writtenHostPath !== null && existsSync(writtenHostPath)).toBe(
 				true,
 			);
 			expect(record.ctx_ptr).toBe(true);
-			expect(record.ptr).toBe(path.join(tmpDir, "t5_c9.log"));
+			expect(record.ptr).toBe(writtenHostPath ?? "");
+			expect(path.basename(record.ptr)).toMatch(/^t5_c9_[0-9a-f]{8}_.+\.log$/);
 		} finally {
 			rmSync(tmpDir, { recursive: true, force: true });
 		}

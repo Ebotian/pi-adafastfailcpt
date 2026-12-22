@@ -4,11 +4,12 @@
 		"module": "ESNext",
 		"moduleResolution": "bundler",
 		"allowImportingTsExtensions": true,
+		"rewriteRelativeImportExtensions": true,
 		"strict": true,
 		"noUncheckedIndexedAccess": true,
 		"skipLibCheck": true,
 		"noEmit": true,
-		"types": ["node"]
+		"types": ["node", "bun"]
 	},
 	"include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
 }

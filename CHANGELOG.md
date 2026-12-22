@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Fail closed when spill persistence fails or `spillDir` is omitted without `skipDiskWrite: true`; preserve original output and skip history edits/reclaim credits on failure (#01).
+- Isolate spill files by `sessionId`, call-ID SHA-256 hash, and exclusive unique suffix so distinct sessions, normalized IDs (`a:b` vs `a/b`), and repeated spills never overwrite prior pointers (#02).
+- Preserve mixed text+image `toolResult` blocks, order, image bytes, and captions in-place during both fast admission and slow epoch compaction (#03).
+- Fix causal timing in `observeTurnTelemetry` by pairing `deltaTok` with turn `k-1`'s post-admission final chars, and invalidate baseline on compaction, `model_select`, `input`, and `aborted`/`error` (#04).
+- Correlate `StateAnchor` `toolCall` IDs with non-error `toolResult`s for `files_written` and `verified_addrs_urls`, moving unverified mentions to `mentioned_addrs_urls` (#05).
+- Scale `minReclaimTok` floor proportionally to short context windows and report `skipReason` on `EpochSelectionResult` (#06).
+- Allow `StateAnchor` trimming loop to shrink arrays down to empty so serialized output strictly obeys its character budget (#07).
+- Pass through normal `exitCode === 124` from bash commands without appending timeout receipts unless watchdog terminated, backend threw `timeout:`, or opt-in `treatExitCode124AsTimeout` is enabled (#08).
+- Maintain independent rolling tail buffers in `wrapBashOperations`, enforce `tailMaxBytes` after UTF-8 decoding, and report `output_truncated`/`captured_bytes`/`total_bytes`/`truncated_head_bytes` (#09).
+- Inherit `shellPath` and `shellCommandPrefix` from `pi.getSettings()` (and explicit `FailFastPluginOptions`) when decorating built-in `bash`, avoiding double-prefix in `user_bash` (#10).
+- Apply `hardCaps.defaultBashSec` independently of `maxBashSec`, and smooth `evaluateNlWrapup` short-budget deadline offset via `min(90s, 0.2 * deadline)` (#11).
+- Skip storing nested `parentToolCallId` entries in `cmdSigByCallId`, always delete on `tool_result` entry before early returns, and bound map size to 256 (#12).
+- Emit `dist/*.js` and `dist/*.d.ts` via `tsconfig.build.json` for native Node ESM / TypeScript consumers while keeping `pi.extensions` TS entrypoints (#13).
+- Add `devDependencies`, `typecheck` script, portable `fileURLToPath(import.meta.url)` paths, narrowed `AssistantContentBlockLike[]` test helper, and CI tarball import smoke tests (#14).
+
+### Changed
+
+- Clarified in `README.md` that `kv_reprefill_tok: 0` reflects structural append-only filtering rather than an on-wire provider cache measurement.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

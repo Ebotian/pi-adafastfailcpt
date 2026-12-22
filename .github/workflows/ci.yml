@@ -13,11 +13,44 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dev dependencies
+        run: bun install
       - name: Lint & format check (Biome)
-        run: bunx @biomejs/biome check .
+        run: bun run lint
       - name: Strict 4-layer DAG & portability check
         run: bun run check:dag
+      - name: TypeScript typecheck
+        run: bun run typecheck
       - name: Run test suite
-        run: bun test tests/
-      - name: Inspect npm tarball
-        run: npm pack --dry-run
+        run: bun run test
+      - name: Build dist JS + declarations
+        run: bun run build
+      - name: Packed tarball import smoke test (Node ESM + Bun)
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          npm pack --pack-destination "$tmp"
+          tarball=$(ls "$tmp"/pi-adafastfailcpt-*.tgz)
+          mkdir -p "$tmp/node_modules/pi-adafastfailcpt"
+          tar -xzf "$tarball" -C "$tmp/node_modules/pi-adafastfailcpt" --strip-components=1
+          cat > "$tmp/check.mjs" <<'EOF'
+          const root = await import("pi-adafastfailcpt");
+          const ctx = await import("pi-adafastfailcpt/ctx-snr");
+          const ff = await import("pi-adafastfailcpt/fail-fast");
+          if (typeof root.ctxSnrPlugin !== "function") {
+            throw new Error("root export missing ctxSnrPlugin");
+          }
+          if (typeof ctx.ctxSnrPlugin !== "function") {
+            throw new Error("ctx-snr export missing ctxSnrPlugin");
+          }
+          if (typeof ff.failFastPlugin !== "function") {
+            throw new Error("fail-fast export missing failFastPlugin");
+          }
+          console.log("subpath import ok");
+          EOF
+          node "$tmp/check.mjs"
+          bun "$tmp/check.mjs"

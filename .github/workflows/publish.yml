@@ -20,11 +20,10 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+      - name: Install dev dependencies
+        run: bun install
       - name: Verify before publish
-        run: |
-          bunx @biomejs/biome check .
-          bun run check:dag
-          bun test tests/
+        run: bun run check
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

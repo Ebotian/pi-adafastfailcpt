@@ -2,6 +2,7 @@
 // streaming survival watchdog, codemode deadline guard, and non-blocking UI status.
 // Module deps: mod.config, mod.watchdog ONLY.
 
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -25,6 +26,9 @@ export interface PiFailFastContextLike {
 	readonly cwd?: string;
 	readonly hasUI?: boolean;
 	readonly mode?: string;
+	readonly sessionManager?: {
+		readonly getSessionId?: () => string | undefined;
+	};
 	readonly ui?: PiUiLike;
 }
 
@@ -43,6 +47,11 @@ export interface PiFailFastApiLike {
 	) => void;
 	getFlag: (name: string) => boolean | string | undefined;
 	registerTool: (tool: unknown) => void;
+	getSettings?: () => {
+		readonly shellPath?: string;
+		readonly shellCommandPrefix?: string;
+		readonly [key: string]: unknown;
+	};
 }
 
 export interface PiCodingAgentBashExports {
@@ -51,7 +60,20 @@ export interface PiCodingAgentBashExports {
 	}) => BashOperationsLike;
 	readonly createBashToolDefinition: (
 		cwd: string,
-		options?: { readonly operations?: BashOperationsLike },
+		options?: {
+			readonly operations?: BashOperationsLike;
+			readonly commandPrefix?: string;
+			readonly shellPath?: string;
+			readonly spawnHook?: (ctx: {
+				command: string;
+				cwd: string;
+				env: NodeJS.ProcessEnv;
+			}) => {
+				command: string;
+				cwd: string;
+				env: NodeJS.ProcessEnv;
+			};
+		},
 	) => unknown;
 }
 
@@ -59,6 +81,8 @@ export interface FailFastPluginOptions extends RuntimeConfigInput {
 	readonly piCodingAgent?: PiCodingAgentBashExports;
 	readonly cwd?: string;
 	readonly tickIntervalMs?: number;
+	readonly shellPath?: string;
+	readonly commandPrefix?: string;
 }
 
 const STATUS_KEY = "pi-adafastfailcpt:liveness";
@@ -236,10 +260,44 @@ export async function failFastPlugin(
 
 	let currentTurnIndex = 0;
 	let activeCtx: PiFailFastContextLike | undefined;
+	let activeSessionId = `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
+
+	const updateSessionId = (ctx: PiFailFastContextLike | undefined): void => {
+		const raw = ctx?.sessionManager?.getSessionId?.();
+		if (typeof raw === "string" && raw.trim().length > 0) {
+			activeSessionId = raw.trim();
+		}
+	};
+
+	const readShellSettings = (): {
+		readonly shellPath?: string;
+		readonly shellCommandPrefix?: string;
+	} => {
+		let settings:
+			| {
+					readonly shellPath?: string;
+					readonly shellCommandPrefix?: string;
+			  }
+			| undefined;
+		try {
+			settings = pi.getSettings?.();
+		} catch {
+			// Pi throws until extension runtime is bound during load.
+			settings = undefined;
+		}
+		const shellPath = opts.shellPath ?? settings?.shellPath;
+		const shellCommandPrefix =
+			opts.commandPrefix ?? settings?.shellCommandPrefix;
+		return {
+			...(shellPath !== undefined ? { shellPath } : {}),
+			...(shellCommandPrefix !== undefined ? { shellCommandPrefix } : {}),
+		};
+	};
 
 	pi.on("session_start", (_event, ctx) => {
 		currentTurnIndex = 0;
 		activeCtx = ctx;
+		updateSessionId(ctx);
 		emitLivenessNotice(ctx, STATUS_KEY, null);
 	});
 
@@ -247,6 +305,7 @@ export async function failFastPlugin(
 		const ev = event as { turnIndex?: number };
 		currentTurnIndex = ev.turnIndex ?? currentTurnIndex;
 		activeCtx = ctx;
+		updateSessionId(ctx);
 	});
 
 	handleCodemodeHooks(pi, readConfig);
@@ -254,8 +313,24 @@ export async function failFastPlugin(
 	const piExports = await resolvePiBashExports(opts.piCodingAgent);
 	let bashWrapped = false;
 	if (piExports) {
-		const baseOps = piExports.createLocalBashOperations();
-		const wrappedOps = wrapBashOperations(baseOps, {
+		let cachedShellPath: string | undefined;
+		let cachedOps: BashOperationsLike | undefined;
+		const getBaseOps = (): BashOperationsLike => {
+			const shellPath = readShellSettings().shellPath;
+			if (!cachedOps || shellPath !== cachedShellPath) {
+				cachedShellPath = shellPath;
+				cachedOps = piExports.createLocalBashOperations(
+					shellPath !== undefined ? { shellPath } : undefined,
+				);
+			}
+			return cachedOps;
+		};
+		const dynamicBaseOps: BashOperationsLike = {
+			exec: (command, cwd, execOptions) =>
+				getBaseOps().exec(command, cwd, execOptions),
+		};
+
+		const wrappedOps = wrapBashOperations(dynamicBaseOps, {
 			getConfig: () => {
 				const cfg = readConfig();
 				return {
@@ -263,21 +338,40 @@ export async function failFastPlugin(
 					hardCaps: cfg.hardCaps,
 					...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 					...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
+					sessionId: activeSessionId,
 				};
 			},
+			getSessionId: () => activeSessionId,
 			getTurnIndex: () => currentTurnIndex,
 			...(opts.tickIntervalMs !== undefined
 				? { tickIntervalMs: opts.tickIntervalMs }
 				: {}),
 			onLiveness: (event) => emitLivenessNotice(activeCtx, STATUS_KEY, event),
 		});
+		const initialShell = readShellSettings();
 		const bashDef = piExports.createBashToolDefinition(
 			opts.cwd ?? process.cwd(),
-			{ operations: wrappedOps },
+			{
+				operations: wrappedOps,
+				...(initialShell.shellCommandPrefix
+					? { commandPrefix: initialShell.shellCommandPrefix }
+					: {}),
+				...(initialShell.shellPath
+					? { shellPath: initialShell.shellPath }
+					: {}),
+				spawnHook: (spawnCtx) => {
+					if (initialShell.shellCommandPrefix) return spawnCtx;
+					const livePrefix = readShellSettings().shellCommandPrefix;
+					return livePrefix
+						? { ...spawnCtx, command: `${livePrefix}\n${spawnCtx.command}` }
+						: spawnCtx;
+				},
+			},
 		);
 		pi.registerTool(bashDef);
 		pi.on("user_bash", (_event, ctx) => {
 			activeCtx = ctx;
+			updateSessionId(ctx);
 			return { operations: wrappedOps };
 		});
 		bashWrapped = true;

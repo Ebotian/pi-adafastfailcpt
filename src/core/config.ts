@@ -166,8 +166,10 @@ export function deriveCtxPolicy(input: {
 	const keepRecentTurns = Math.max(2, Math.round(5 - 2 * p));
 	const minToolAge = Math.max(2, Math.round(5 - 2 * p));
 	const minToolTok = Math.round(800 - 400 * p);
+	const bandTokens = (uHigh - uLow) * W;
+	const minFloor = Math.max(256, Math.min(12_000, bandTokens * 0.35));
 	const minReclaimTok = Math.round(
-		Math.max(12_000, Math.min(80_000, (uHigh - uLow) * W * 0.25)),
+		Math.max(minFloor, Math.min(80_000, bandTokens * 0.25)),
 	);
 
 	return {

@@ -107,9 +107,17 @@ export interface StateAnchor {
 	readonly epoch: number;
 	readonly files_written: string[];
 	readonly verified_addrs_urls: string[];
+	readonly mentioned_addrs_urls?: string[];
 	readonly failed_cmds: string[];
 	readonly compacted_ptrs: string[];
 }
+
+export type EpochSkipReason =
+	| "none"
+	| "below_trigger"
+	| "insufficient_reclaimable"
+	| "spill_failed"
+	| "turn_not_continuing";
 
 export interface EvictionCandidate {
 	readonly entryId: string;
@@ -126,6 +134,8 @@ export interface EvictionCandidate {
 	readonly uniqLineRatio: number;
 	readonly effectiveEntropy: number;
 	readonly refCountRecent: number;
+	readonly originalBlocks?: readonly AssistantContentBlockLike[];
+	readonly compactBlockIndices?: readonly number[];
 }
 
 export interface RankedEvictionCandidate extends EvictionCandidate {
@@ -146,6 +156,7 @@ export interface EpochSelectionResult {
 	readonly evictedToolIds: readonly string[];
 	readonly strippedThinkIds: readonly string[];
 	readonly compactedPtrs: readonly string[];
+	readonly skipReason?: EpochSkipReason;
 }
 
 export interface NlWrapupDecision {
@@ -356,9 +367,11 @@ export function buildStateAnchor(opts: {
 
 	const filesWritten = new Set<string>();
 	const verifiedAddrsUrls = new Set<string>();
+	const mentionedAddrsUrls = new Set<string>();
 	const failedCmds = new Set<string>();
 	const ptrs = new Set<string>(opts.compactedPtrs);
 	const cmdByCallId = new Map<string, string>();
+	const writePathByCallId = new Map<string, string>();
 	const extra = opts.extraPatterns ?? [];
 
 	for (const entry of opts.entries) {
@@ -371,9 +384,12 @@ export function buildStateAnchor(opts: {
 					const id = typeof block.id === "string" ? block.id : "";
 					if (
 						(name === "write" || name === "edit") &&
-						typeof args.path === "string"
+						typeof args.path === "string" &&
+						id
 					) {
-						filesWritten.add(args.path.slice(0, 80));
+						const safePath = args.path.slice(0, 80);
+						writePathByCallId.set(id, safePath);
+						cmdByCallId.set(id, `${name} ${safePath}`.slice(0, 80));
 					}
 					if (name === "bash" && typeof args.command === "string" && id) {
 						cmdByCallId.set(
@@ -384,7 +400,7 @@ export function buildStateAnchor(opts: {
 					if (typeof args.command === "string") {
 						for (const a of extractGenericAnchors(args.command, 4, extra)) {
 							if (a.startsWith("0x") || a.startsWith("http")) {
-								verifiedAddrsUrls.add(a);
+								mentionedAddrsUrls.add(a);
 							}
 						}
 					}
@@ -392,51 +408,93 @@ export function buildStateAnchor(opts: {
 			} else if (msg.role === "toolResult") {
 				const text = extractText(msg.content);
 				const existing = parseExistingCtxPtr(text);
+				const isError = msg.isError === true;
+				const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
 				if (existing) {
 					ptrs.add(existing.ptr);
-					for (const a of existing.anchors) {
+				}
+				if (isError) {
+					if (callId) {
+						const cmd = cmdByCallId.get(callId);
+						if (cmd) failedCmds.add(cmd);
+					}
+					const errAnchors = existing
+						? existing.anchors
+						: extractGenericAnchors(text, 4, extra);
+					for (const a of errAnchors) {
 						if (a.startsWith("0x") || a.startsWith("http")) {
-							verifiedAddrsUrls.add(a);
+							mentionedAddrsUrls.add(a);
 						}
 					}
 				} else {
-					for (const a of extractGenericAnchors(text, 4, extra)) {
-						if (a.startsWith("0x") || a.startsWith("http")) {
-							verifiedAddrsUrls.add(a);
+					if (callId) {
+						const writtenPath = writePathByCallId.get(callId);
+						if (writtenPath) {
+							filesWritten.add(writtenPath);
 						}
 					}
-				}
-				if (msg.isError && msg.toolCallId) {
-					const cmd = cmdByCallId.get(msg.toolCallId);
-					if (cmd) failedCmds.add(cmd);
+					if (existing) {
+						const target =
+							existing.exit_code === 0 ? verifiedAddrsUrls : mentionedAddrsUrls;
+						for (const a of existing.anchors) {
+							if (a.startsWith("0x") || a.startsWith("http")) {
+								target.add(a);
+							}
+						}
+					} else {
+						for (const a of extractGenericAnchors(text, 4, extra)) {
+							if (a.startsWith("0x") || a.startsWith("http")) {
+								verifiedAddrsUrls.add(a);
+							}
+						}
+					}
 				}
 			}
 		}
 	}
 
-	const anchor: StateAnchor = {
+	const mentionedSlice = [...mentionedAddrsUrls].slice(-6);
+	const mutableAnchor: {
+		epoch: number;
+		files_written: string[];
+		verified_addrs_urls: string[];
+		mentioned_addrs_urls?: string[];
+		failed_cmds: string[];
+		compacted_ptrs: string[];
+	} = {
 		epoch: opts.epoch,
 		files_written: [...filesWritten].slice(-8),
 		verified_addrs_urls: [...verifiedAddrsUrls].slice(-10),
+		...(mentionedSlice.length > 0
+			? { mentioned_addrs_urls: mentionedSlice }
+			: {}),
 		failed_cmds: [...failedCmds].slice(-5),
 		compacted_ptrs: [...ptrs].slice(-8),
 	};
 
-	while (JSON.stringify(anchor).length > maxChars) {
-		if (anchor.verified_addrs_urls.length > 2) {
-			anchor.verified_addrs_urls.shift();
-		} else if (anchor.failed_cmds.length > 1) {
-			anchor.failed_cmds.shift();
-		} else if (anchor.files_written.length > 2) {
-			anchor.files_written.shift();
-		} else if (anchor.compacted_ptrs.length > 2) {
-			anchor.compacted_ptrs.shift();
+	while (JSON.stringify(mutableAnchor).length > maxChars) {
+		if (
+			mutableAnchor.mentioned_addrs_urls &&
+			mutableAnchor.mentioned_addrs_urls.length > 0
+		) {
+			mutableAnchor.mentioned_addrs_urls.shift();
+			if (mutableAnchor.mentioned_addrs_urls.length === 0) {
+				delete mutableAnchor.mentioned_addrs_urls;
+			}
+		} else if (mutableAnchor.verified_addrs_urls.length > 0) {
+			mutableAnchor.verified_addrs_urls.shift();
+		} else if (mutableAnchor.failed_cmds.length > 0) {
+			mutableAnchor.failed_cmds.shift();
+		} else if (mutableAnchor.files_written.length > 0) {
+			mutableAnchor.files_written.shift();
+		} else if (mutableAnchor.compacted_ptrs.length > 0) {
+			mutableAnchor.compacted_ptrs.shift();
 		} else {
 			break;
 		}
 	}
 
-	return anchor;
+	return mutableAnchor;
 }
 
 export function evaluateNlWrapup(opts: {
@@ -476,21 +534,26 @@ export function evaluateNlWrapup(opts: {
 		opts.sessionStartMs !== undefined &&
 		Number.isFinite(opts.sessionStartMs)
 	) {
-		const deadlineWindowMs =
-			opts.sessionDeadlineSec > wrapOffsetSec
-				? (opts.sessionDeadlineSec - wrapOffsetSec) * 1000
-				: 0;
-		if (
-			deadlineWindowMs > 0 &&
-			opts.nowMs >= opts.sessionStartMs + deadlineWindowMs
-		) {
+		const effectiveOffsetSec = Math.min(
+			wrapOffsetSec,
+			opts.sessionDeadlineSec * 0.2,
+		);
+		const deadlineWindowMs = Math.max(
+			0,
+			(opts.sessionDeadlineSec - effectiveOffsetSec) * 1000,
+		);
+		if (opts.nowMs >= opts.sessionStartMs + deadlineWindowMs) {
+			const cue =
+				effectiveOffsetSec === NL_WRAPUP_OFFSET_SEC
+					? NL_DEADLINE_CUE
+					: `session_time_remaining<=${Math.ceil(effectiveOffsetSec)}s; action=submit_best_result_and_conclude`;
 			return {
 				state: { ...opts.state, phase: "SOFT_CONCLUDE" },
 				entries: [
 					{
 						type: "custom_message",
 						customType: "nl-wrapup-deadline",
-						content: NL_DEADLINE_CUE,
+						content: cue,
 						display: false,
 					},
 				],
@@ -606,6 +669,7 @@ export function selectEpochActions(opts: {
 			evictedToolIds: [],
 			strippedThinkIds: [],
 			compactedPtrs: [],
+			skipReason: "below_trigger",
 		};
 	}
 
@@ -654,6 +718,75 @@ export function selectEpochActions(opts: {
 				}
 			}
 		} else if (primary.role === "toolResult" && age >= policy.minToolAge) {
+			const hasNonText =
+				Array.isArray(primary.content) &&
+				primary.content.some((b) => b.type !== "text");
+			if (hasNonText && Array.isArray(primary.content)) {
+				const compactBlockIndices: number[] = [];
+				const targetedTexts: string[] = [];
+				let totalEstTok = 0;
+				let totalReclaimTok = 0;
+				for (let bIdx = 0; bIdx < primary.content.length; bIdx += 1) {
+					const block = primary.content[bIdx];
+					if (block?.type !== "text" || typeof block.text !== "string") {
+						continue;
+					}
+					const blockPtr = parseExistingCtxPtr(block.text);
+					if (blockPtr) {
+						existingPtrPaths.push(blockPtr.ptr);
+					}
+					const isAlreadyBlockTombstone =
+						blockPtr !== null && !block.text.includes("\n---slice---\n");
+					if (isAlreadyBlockTombstone) continue;
+					const blockTok = Math.ceil(block.text.length * rhoHat);
+					if (blockTok < policy.minToolTok) continue;
+					const blockReclaim = Math.max(0, blockTok - TOMBSTONE_EST_TOK);
+					if (blockReclaim <= 0) continue;
+					compactBlockIndices.push(bIdx);
+					targetedTexts.push(block.text);
+					totalEstTok += blockTok;
+					totalReclaimTok += blockReclaim;
+				}
+				if (compactBlockIndices.length === 0 || totalReclaimTok <= 0) continue;
+				const combinedTargeted = targetedTexts.join("\n");
+				const gzRatio = computeGzRatio(combinedTargeted);
+				const uniqLineRatio = computeUniqLineRatio(combinedTargeted);
+				const effectiveEntropy = computeEffectiveEntropy(
+					gzRatio,
+					uniqLineRatio,
+				);
+				const anchors = extractGenericAnchors(combinedTargeted, 12, extra);
+				let refCountRecent = 0;
+				for (const a of anchors) {
+					if (a.length >= 4 && recentWindowText.includes(a)) {
+						refCountRecent += 1;
+					}
+				}
+				const callId =
+					typeof primary.toolCallId === "string"
+						? primary.toolCallId
+						: entry.sourceEntry.id;
+				toolCandidates.push({
+					entryId: entry.sourceEntry.id,
+					turn,
+					age,
+					tokens: totalEstTok,
+					reclaimTok: totalReclaimTok,
+					rawText: combinedTargeted,
+					callId,
+					cmdSig: cmdByCallId.get(callId) ?? "",
+					isError: primary.isError === true,
+					existingPtr: null,
+					gzRatio,
+					uniqLineRatio,
+					effectiveEntropy,
+					refCountRecent,
+					originalBlocks: primary.content,
+					compactBlockIndices,
+				});
+				continue;
+			}
+
 			const rawText = extractText(primary.content);
 			const existingPtr = parseExistingCtxPtr(rawText);
 			if (existingPtr) {
@@ -731,6 +864,7 @@ export function selectEpochActions(opts: {
 			evictedToolIds: [],
 			strippedThinkIds: [],
 			compactedPtrs: [],
+			skipReason: "insufficient_reclaimable",
 		};
 	}
 
@@ -755,6 +889,64 @@ export function selectEpochActions(opts: {
 	const ranked = rankEvictionCandidates(toolCandidates);
 	for (const cand of ranked) {
 		if (projectedTok <= opts.band.targetLowTok) break;
+		if (cand.originalBlocks && cand.compactBlockIndices) {
+			const nextContent: Record<string, unknown>[] = cand.originalBlocks.map(
+				(b) => ({ ...b }),
+			);
+			let compactedAny = false;
+			let actualReclaim = 0;
+			for (const idx of cand.compactBlockIndices) {
+				const origBlock = cand.originalBlocks[idx];
+				if (!origBlock || typeof origBlock.text !== "string") continue;
+				const blockText = origBlock.text;
+				let blockPtr = parseExistingCtxPtr(blockText);
+				if (!blockPtr) {
+					const blockGz = computeGzRatio(blockText);
+					const blockUniq = computeUniqLineRatio(blockText);
+					const blockH = computeEffectiveEntropy(blockGz, blockUniq);
+					const blockAnchors = extractGenericAnchors(blockText, 12, extra);
+					const blockTok = Math.ceil(blockText.length * rhoHat);
+					const built = buildCtxPtrRecord({
+						rawData: blockText,
+						turnIndex: cand.turn,
+						callId: `${cand.callId}_b${idx}`,
+						...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+						...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+						...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+						...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+						estTok: blockTok,
+						gzRatio: blockGz,
+						uniqLineRatio: blockUniq,
+						entropy: blockH,
+						exitCode: cand.isError ? 1 : 0,
+						cmdSig: cand.cmdSig,
+						anchors: blockAnchors,
+						...(opts.skipDiskWrite !== undefined
+							? { skipDiskWrite: opts.skipDiskWrite }
+							: {}),
+					});
+					if (built.status === "failed") {
+						continue;
+					}
+					blockPtr = built.record;
+				}
+				nextContent[idx] = { type: "text", text: formatTombstone(blockPtr) };
+				compactedPtrs.push(blockPtr.ptr);
+				const blockTok = Math.ceil(blockText.length * rhoHat);
+				actualReclaim += Math.max(0, blockTok - TOMBSTONE_EST_TOK);
+				compactedAny = true;
+			}
+			if (!compactedAny) continue;
+			edits.push({
+				type: "context_edit",
+				targetId: cand.entryId,
+				replacement: { content: nextContent },
+			});
+			evictedToolIds.push(cand.entryId);
+			projectedTok -= actualReclaim;
+			reclaimedTok += actualReclaim;
+			continue;
+		}
 		let ptr = cand.existingPtr;
 		if (!ptr) {
 			const anchors = extractGenericAnchors(cand.rawText, 12, extra);
@@ -777,6 +969,9 @@ export function selectEpochActions(opts: {
 					? { skipDiskWrite: opts.skipDiskWrite }
 					: {}),
 			});
+			if (built.status === "failed") {
+				continue;
+			}
 			ptr = built.record;
 		}
 		edits.push({
@@ -788,6 +983,24 @@ export function selectEpochActions(opts: {
 		compactedPtrs.push(ptr.ptr);
 		projectedTok -= cand.reclaimTok;
 		reclaimedTok += cand.reclaimTok;
+	}
+
+	if (edits.length === 0) {
+		return {
+			triggered: false,
+			epoch: opts.epoch,
+			currentTok,
+			projectedTok: currentTok,
+			reclaimableTok,
+			reclaimedTok: 0,
+			edits: [],
+			stateAnchorEntry: null,
+			stateAnchor: null,
+			evictedToolIds: [],
+			strippedThinkIds: [],
+			compactedPtrs: [],
+			skipReason: "spill_failed",
+		};
 	}
 
 	const nextEpoch = opts.epoch + 1;
@@ -818,6 +1031,7 @@ export function selectEpochActions(opts: {
 		evictedToolIds,
 		strippedThinkIds,
 		compactedPtrs: [...new Set(compactedPtrs)],
+		skipReason: "none",
 	};
 }
 
@@ -904,6 +1118,7 @@ export function planTurnBoundary(opts: {
 				evictedToolIds: [],
 				strippedThinkIds: [],
 				compactedPtrs: [],
+				skipReason: "turn_not_continuing" as const,
 			};
 
 	const draftEntries: BoundaryDraftEntry[] = [];

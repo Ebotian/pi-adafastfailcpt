@@ -38,6 +38,7 @@ export {
 	getDefaultSpillDir,
 	resolveSpillPaths,
 	type SpillPaths,
+	type SpillStatus,
 	sanitizeToken,
 } from "./core/spill.ts";
 export {
@@ -58,6 +59,7 @@ export {
 	type BoundaryDraftEntry,
 	buildStateAnchor,
 	type EpochSelectionResult,
+	type EpochSkipReason,
 	type EvictionCandidate,
 	evaluateNlWrapup,
 	NL_BUDGET_CUE,
