@@ -4,9 +4,12 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import {
+	accessSync,
+	constants as fsConstants,
 	linkSync,
 	mkdirSync,
 	renameSync,
+	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -269,4 +272,109 @@ export function buildCtxPtrRecord(opts: {
 		status,
 		...(error !== undefined ? { error } : {}),
 	};
+}
+
+export function removeSpillFile(hostPath: string | null | undefined): void {
+	if (!hostPath) return;
+	try {
+		unlinkSync(hostPath);
+	} catch {
+		// Ignore missing/already-removed spill files.
+	}
+}
+
+export function fitCtxPtrHeader(
+	record: CtxPtrRecord,
+	maxHeaderBytes: number,
+): {
+	readonly record: CtxPtrRecord;
+	readonly headerLine: string;
+} | null {
+	if (!Number.isFinite(maxHeaderBytes) || maxHeaderBytes <= 0) {
+		return null;
+	}
+	const cur: {
+		ctx_ptr: true;
+		ptr: string;
+		bytes: number;
+		est_tok: number;
+		gz_ratio: number;
+		uniq_line_ratio: number;
+		entropy: number;
+		exit_code: number;
+		cmd_sig: string;
+		anchors: string[];
+		restore: string;
+	} = {
+		...record,
+		anchors: [...record.anchors],
+	};
+
+	const buildRestore = (anchors: readonly string[], ptr: string): string =>
+		`rg -n ${anchors[0] ?? "<pat>"} ${ptr}`;
+
+	let headerLine = JSON.stringify(cur);
+	while (Buffer.byteLength(headerLine, "utf8") > maxHeaderBytes) {
+		if (cur.anchors.length > 0) {
+			cur.anchors.pop();
+			if (cur.restore.length > 0) {
+				cur.restore = buildRestore(cur.anchors, cur.ptr);
+			}
+		} else if (cur.cmd_sig.length > 0) {
+			const cps = Array.from(cur.cmd_sig);
+			cur.cmd_sig =
+				cps.length <= 16
+					? ""
+					: cps.slice(0, Math.floor(cps.length / 2)).join("");
+		} else if (cur.restore.length > 0) {
+			cur.restore = "";
+		} else {
+			return null;
+		}
+		headerLine = JSON.stringify(cur);
+	}
+
+	return { record: cur, headerLine };
+}
+
+export function verifyExistingSpillReadable(
+	ptr: CtxPtrRecord,
+	opts: {
+		readonly spillDir?: string;
+		readonly displayDir?: string;
+		readonly skipDiskWrite?: boolean;
+	} = {},
+): boolean {
+	if (opts.skipDiskWrite === true) return true;
+	const displayBase = opts.displayDir?.trim().replace(/\/+$/, "") || "";
+	const spillBase = opts.spillDir?.trim() || "";
+	let candidate: string;
+
+	if (displayBase) {
+		if (!spillBase) return false;
+		const prefix = `${displayBase}/`;
+		if (!ptr.ptr.startsWith(prefix)) return false;
+		const rel = ptr.ptr.slice(prefix.length);
+		const hostRoot = path.resolve(spillBase);
+		candidate = path.resolve(hostRoot, rel);
+		if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
+	} else if (path.isAbsolute(ptr.ptr)) {
+		candidate = ptr.ptr;
+	} else if (spillBase) {
+		const hostRoot = path.resolve(spillBase);
+		candidate = path.resolve(hostRoot, ptr.ptr);
+		if (!candidate.startsWith(`${hostRoot}${path.sep}`)) return false;
+	} else {
+		return false;
+	}
+
+	try {
+		const st = statSync(candidate);
+		if (!st.isFile()) return false;
+		accessSync(candidate, fsConstants.R_OK);
+		if (ptr.bytes > 0 && st.size !== ptr.bytes) return false;
+		return true;
+	} catch {
+		return false;
+	}
 }

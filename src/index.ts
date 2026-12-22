@@ -35,21 +35,28 @@ export {
 	buildCtxPtrRecord,
 	CTX_PTR_MARKER,
 	type CtxPtrRecord,
+	fitCtxPtrHeader,
 	getDefaultSpillDir,
+	removeSpillFile,
 	resolveSpillPaths,
 	type SpillPaths,
 	type SpillStatus,
 	sanitizeToken,
+	verifyExistingSpillReadable,
 } from "./core/spill.ts";
 export {
+	type AdmitMixedToolInput,
+	type AdmitMixedToolOutput,
 	type AdmitToolInput,
 	type AdmitToolOutput,
+	admitMixedToolBlocks,
 	admitToolOutput,
 	assembleSpillView,
 	buildInlineDigest,
 	collectOutputAnchors,
 	computeAdmitBudget,
 	shouldBypassNested,
+	type ToolContentBlockLike,
 } from "./engines/admission.ts";
 export {
 	type AssistantContentBlockLike,

@@ -389,21 +389,26 @@ export function wrapBashOperations(
 			const sessionId =
 				opts.getSessionId?.() ?? liveCfg?.sessionId ?? opts.sessionId;
 
-			// Respect explicit per-call timeout, else defaultBashSec, then clamp to maxBashSec if set.
-			let effectiveTimeout: number | undefined =
-				execOptions.timeout !== undefined &&
-				Number.isFinite(execOptions.timeout) &&
-				execOptions.timeout > 0
-					? Math.max(1, Math.trunc(execOptions.timeout))
-					: hardCaps.defaultBashSec !== undefined
-						? Math.max(1, Math.trunc(hardCaps.defaultBashSec))
-						: undefined;
-			if (hardCaps.maxBashSec !== undefined) {
-				const cap = Math.max(1, Math.trunc(hardCaps.maxBashSec));
-				effectiveTimeout =
-					effectiveTimeout !== undefined
-						? Math.min(effectiveTimeout, cap)
-						: cap;
+			let effectiveTimeout: number | undefined;
+			if (execOptions.timeout !== undefined) {
+				// Preserve explicit caller timeout verbatim: fractional seconds stay exact,
+				// and invalid values (<= 0, NaN, Infinity) pass through to host validation.
+				effectiveTimeout = execOptions.timeout;
+				if (
+					hardCaps.maxBashSec !== undefined &&
+					Number.isFinite(effectiveTimeout) &&
+					effectiveTimeout > 0
+				) {
+					effectiveTimeout = Math.min(effectiveTimeout, hardCaps.maxBashSec);
+				}
+			} else {
+				effectiveTimeout = hardCaps.defaultBashSec;
+				if (hardCaps.maxBashSec !== undefined) {
+					effectiveTimeout =
+						effectiveTimeout !== undefined
+							? Math.min(effectiveTimeout, hardCaps.maxBashSec)
+							: hardCaps.maxBashSec;
+				}
 			}
 
 			const startedAtMs = nowFn();

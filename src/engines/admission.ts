@@ -16,7 +16,12 @@ import {
 	foldLowEntropyText,
 	sliceUtf8HeadTail,
 } from "../core/entropy.ts";
-import { buildCtxPtrRecord, type CtxPtrRecord } from "../core/spill.ts";
+import {
+	buildCtxPtrRecord,
+	type CtxPtrRecord,
+	fitCtxPtrHeader,
+	removeSpillFile,
+} from "../core/spill.ts";
 
 const LOW_GZ_THRESHOLD = 0.25;
 const LOW_UNIQ_THRESHOLD = 0.45;
@@ -108,23 +113,27 @@ export function assembleSpillView(opts: {
 	readonly extraPatterns?: readonly RegExp[];
 	readonly extraErrorRx?: RegExp;
 }): string {
-	const overhead =
-		Buffer.byteLength(opts.headerLine, "utf8") +
-		Buffer.byteLength(SLICE_SEP, "utf8");
-	const remainingBudget = Math.max(128, opts.budgetBytes - overhead);
+	const headerBytes = Buffer.byteLength(opts.headerLine, "utf8");
+	const sepBytes = Buffer.byteLength(SLICE_SEP, "utf8");
+	const remainingBudget = opts.budgetBytes - headerBytes - sepBytes;
+	if (remainingBudget <= 0) {
+		return opts.headerLine;
+	}
 	const omitBanner = `\n...[spilled ${opts.rawBytes}B -> ${opts.ptr}]...\n`;
-	const digest = buildInlineDigest(
+	let digest = buildInlineDigest(
 		opts.rawText,
 		remainingBudget,
 		omitBanner,
 		opts.shouldFold,
 		opts.extraErrorRx,
 	);
-	const combined = `${opts.headerLine}${SLICE_SEP}${digest}`;
-	if (Buffer.byteLength(combined, "utf8") <= opts.budgetBytes) {
-		return combined;
+	if (Buffer.byteLength(digest, "utf8") > remainingBudget) {
+		digest = sliceUtf8HeadTail(digest, remainingBudget, "\n...\n");
+		if (Buffer.byteLength(digest, "utf8") > remainingBudget) {
+			digest = sliceUtf8HeadTail(digest, remainingBudget, "");
+		}
 	}
-	return sliceUtf8HeadTail(combined, opts.budgetBytes, "\n...\n");
+	return `${opts.headerLine}${SLICE_SEP}${digest}`;
 }
 
 export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
@@ -197,26 +206,25 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 		12,
 		input.extraAnchorPatterns ?? [],
 	);
-	const { record, headerLine, writtenHostPath, status, error } =
-		buildCtxPtrRecord({
-			rawData: rawBuf,
-			turnIndex: input.turnIndex,
-			callId: input.callId,
-			...(input.spillDir ? { spillDir: input.spillDir } : {}),
-			...(input.displayDir ? { displayDir: input.displayDir } : {}),
-			...(input.sessionId ? { sessionId: input.sessionId } : {}),
-			...(input.flat !== undefined ? { flat: input.flat } : {}),
-			estTok: Math.ceil(input.rawText.length * rho),
-			gzRatio,
-			uniqLineRatio,
-			entropy: effectiveEntropy,
-			exitCode: input.exitCode ?? 0,
-			...(input.cmdSig ? { cmdSig: input.cmdSig } : {}),
-			anchors,
-			...(input.skipDiskWrite !== undefined
-				? { skipDiskWrite: input.skipDiskWrite }
-				: {}),
-		});
+	const { record, writtenHostPath, status, error } = buildCtxPtrRecord({
+		rawData: rawBuf,
+		turnIndex: input.turnIndex,
+		callId: input.callId,
+		...(input.spillDir ? { spillDir: input.spillDir } : {}),
+		...(input.displayDir ? { displayDir: input.displayDir } : {}),
+		...(input.sessionId ? { sessionId: input.sessionId } : {}),
+		...(input.flat !== undefined ? { flat: input.flat } : {}),
+		estTok: Math.ceil(input.rawText.length * rho),
+		gzRatio,
+		uniqLineRatio,
+		entropy: effectiveEntropy,
+		exitCode: input.exitCode ?? 0,
+		...(input.cmdSig ? { cmdSig: input.cmdSig } : {}),
+		anchors,
+		...(input.skipDiskWrite !== undefined
+			? { skipDiskWrite: input.skipDiskWrite }
+			: {}),
+	});
 
 	if (status === "failed") {
 		return {
@@ -236,12 +244,35 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 		};
 	}
 
+	const sepBytes = Buffer.byteLength(SLICE_SEP, "utf8");
+	const fitted =
+		fitCtxPtrHeader(record, Math.max(256, budgetBytes - sepBytes - 128)) ??
+		fitCtxPtrHeader(record, budgetBytes);
+	if (!fitted) {
+		removeSpillFile(writtenHostPath);
+		return {
+			spilled: false,
+			folded: false,
+			bypassed: false,
+			text: input.rawText,
+			ctxPtr: null,
+			writtenHostPath: null,
+			spillFailed: true,
+			spillError: "ctx_ptr header exceeds budgetBytes",
+			budgetBytes,
+			effectiveEntropy,
+			gzRatio,
+			uniqLineRatio,
+			kv_reprefill_tok: 0,
+		};
+	}
+
 	const shouldFold =
 		gzRatio < LOW_GZ_THRESHOLD || uniqLineRatio < LOW_UNIQ_THRESHOLD;
 	const text = assembleSpillView({
-		headerLine,
+		headerLine: fitted.headerLine,
 		rawText: input.rawText,
-		ptr: record.ptr,
+		ptr: fitted.record.ptr,
 		rawBytes: rawBuf.length,
 		budgetBytes,
 		shouldFold,
@@ -256,12 +287,364 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 		folded: shouldFold,
 		bypassed: false,
 		text,
-		ctxPtr: record,
+		ctxPtr: fitted.record,
 		writtenHostPath,
 		budgetBytes,
 		effectiveEntropy,
 		gzRatio,
 		uniqLineRatio,
+		kv_reprefill_tok: 0,
+	};
+}
+
+export interface ToolContentBlockLike {
+	readonly type: string;
+	readonly text?: string;
+	readonly [key: string]: unknown;
+}
+
+export interface AdmitMixedToolInput {
+	readonly blocks: readonly ToolContentBlockLike[];
+	readonly turnIndex: number;
+	readonly callId: string;
+	readonly policy: CtxPolicy;
+	readonly occupancy: number;
+	readonly rhoHat?: number;
+	readonly parentToolCallId?: string;
+	readonly exitCode?: number;
+	readonly cmdSig?: string;
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly flat?: boolean;
+	readonly extraAnchorPatterns?: readonly RegExp[];
+	readonly extraErrorRx?: RegExp;
+	readonly skipDiskWrite?: boolean;
+}
+
+export interface AdmitMixedToolOutput {
+	readonly spilled: boolean;
+	readonly bypassed: boolean;
+	readonly spillFailed?: boolean;
+	readonly spillError?: string;
+	readonly blocks: readonly Record<string, unknown>[];
+	readonly writtenHostPaths: readonly string[];
+	readonly budgetBytes: number;
+	readonly kv_reprefill_tok: 0;
+}
+
+const MULTI_RUN_STUB = "[see ctx_ptr above]";
+
+export function admitMixedToolBlocks(
+	input: AdmitMixedToolInput,
+): AdmitMixedToolOutput {
+	if (shouldBypassNested(input.parentToolCallId)) {
+		return {
+			spilled: false,
+			bypassed: true,
+			blocks: input.blocks.map((b) => ({ ...b })),
+			writtenHostPaths: [],
+			budgetBytes: input.policy.bMax,
+			kv_reprefill_tok: 0,
+		};
+	}
+
+	interface TextRun {
+		readonly startIdx: number;
+		readonly endIdx: number;
+		readonly blocks: ToolContentBlockLike[];
+		readonly joinedText: string;
+		readonly rawBytes: number;
+	}
+
+	const runs: TextRun[] = [];
+	let totalTextBytes = 0;
+	let i = 0;
+	while (i < input.blocks.length) {
+		const b = input.blocks[i];
+		if (b?.type === "text" && typeof b.text === "string") {
+			const startIdx = i;
+			const runBlocks: ToolContentBlockLike[] = [];
+			const parts: string[] = [];
+			let runBytes = 0;
+			while (i < input.blocks.length) {
+				const cur = input.blocks[i];
+				if (cur?.type !== "text" || typeof cur.text !== "string") break;
+				runBlocks.push(cur);
+				parts.push(cur.text);
+				runBytes += Buffer.byteLength(cur.text, "utf8");
+				i += 1;
+			}
+			const joinedText = parts.join("\n");
+			totalTextBytes += runBytes;
+			runs.push({
+				startIdx,
+				endIdx: i - 1,
+				blocks: runBlocks,
+				joinedText,
+				rawBytes: Buffer.byteLength(joinedText, "utf8"),
+			});
+		} else {
+			i += 1;
+		}
+	}
+
+	if (runs.length === 0 || totalTextBytes <= B_MIN) {
+		return {
+			spilled: false,
+			bypassed: false,
+			blocks: input.blocks.map((b) => ({ ...b })),
+			writtenHostPaths: [],
+			budgetBytes: B_MIN,
+			kv_reprefill_tok: 0,
+		};
+	}
+
+	const combinedAll = runs.map((r) => r.joinedText).join("\n");
+	const combinedBuf = Buffer.from(combinedAll, "utf8");
+	const gzRatio = computeGzRatio(combinedBuf);
+	const uniqLineRatio = computeUniqLineRatio(combinedAll);
+	const effectiveEntropy = computeEffectiveEntropy(gzRatio, uniqLineRatio);
+	const totalBudgetBytes = computeAdmitBudget(
+		input.policy,
+		input.occupancy,
+		effectiveEntropy,
+	);
+
+	if (totalTextBytes <= totalBudgetBytes) {
+		return {
+			spilled: false,
+			bypassed: false,
+			blocks: input.blocks.map((b) => ({ ...b })),
+			writtenHostPaths: [],
+			budgetBytes: totalBudgetBytes,
+			kv_reprefill_tok: 0,
+		};
+	}
+
+	// Preserve small text runs (e.g. short captions) verbatim before allocating remainder.
+	const sortedRunIndices = runs
+		.map((_, idx) => idx)
+		.sort((a, b) => (runs[a]?.rawBytes ?? 0) - (runs[b]?.rawBytes ?? 0));
+	let remainingBudget = totalBudgetBytes;
+	let remainingCount = runs.length;
+	const keepVerbatim = new Set<number>();
+	for (const rIdx of sortedRunIndices) {
+		const run = runs[rIdx];
+		if (!run) continue;
+		const share = Math.floor(remainingBudget / Math.max(1, remainingCount));
+		if (run.rawBytes <= share) {
+			keepVerbatim.add(rIdx);
+			remainingBudget -= run.rawBytes;
+			remainingCount -= 1;
+		} else {
+			break;
+		}
+	}
+
+	const spillRunIndices = runs
+		.map((_, idx) => idx)
+		.filter((idx) => !keepVerbatim.has(idx));
+	const sepBytes = Buffer.byteLength(SLICE_SEP, "utf8");
+	const rho =
+		input.rhoHat !== undefined &&
+		Number.isFinite(input.rhoHat) &&
+		input.rhoHat > 0
+			? input.rhoHat
+			: 0.42;
+	const shouldFold =
+		gzRatio < LOW_GZ_THRESHOLD || uniqLineRatio < LOW_UNIQ_THRESHOLD;
+
+	const createdFiles: string[] = [];
+	const replacementByRun = new Map<number, string>();
+
+	const cleanupAndFail = (errMsg: string): AdmitMixedToolOutput => {
+		for (const f of createdFiles) removeSpillFile(f);
+		return {
+			spilled: false,
+			bypassed: false,
+			spillFailed: true,
+			spillError: errMsg,
+			blocks: input.blocks.map((b) => ({ ...b })),
+			writtenHostPaths: [],
+			budgetBytes: totalBudgetBytes,
+			kv_reprefill_tok: 0,
+		};
+	};
+
+	if (spillRunIndices.length === 0) {
+		return {
+			spilled: false,
+			bypassed: false,
+			blocks: input.blocks.map((b) => ({ ...b })),
+			writtenHostPaths: [],
+			budgetBytes: totalBudgetBytes,
+			kv_reprefill_tok: 0,
+		};
+	}
+
+	const perRunShare = Math.floor(remainingBudget / spillRunIndices.length);
+	if (spillRunIndices.length === 1 || perRunShare >= 512) {
+		const remainder = remainingBudget - perRunShare * spillRunIndices.length;
+		for (let k = 0; k < spillRunIndices.length; k += 1) {
+			const rIdx = spillRunIndices[k];
+			if (rIdx === undefined) continue;
+			const run = runs[rIdx];
+			if (!run) continue;
+			const runBudget = perRunShare + (k < remainder ? 1 : 0);
+			const anchors = collectOutputAnchors(
+				run.joinedText,
+				12,
+				input.extraAnchorPatterns ?? [],
+			);
+			const built = buildCtxPtrRecord({
+				rawData: Buffer.from(run.joinedText, "utf8"),
+				turnIndex: input.turnIndex,
+				callId: `${input.callId}_r${rIdx}`,
+				...(input.spillDir ? { spillDir: input.spillDir } : {}),
+				...(input.displayDir ? { displayDir: input.displayDir } : {}),
+				...(input.sessionId ? { sessionId: input.sessionId } : {}),
+				...(input.flat !== undefined ? { flat: input.flat } : {}),
+				estTok: Math.ceil(run.joinedText.length * rho),
+				gzRatio,
+				uniqLineRatio,
+				entropy: effectiveEntropy,
+				exitCode: input.exitCode ?? 0,
+				...(input.cmdSig ? { cmdSig: input.cmdSig } : {}),
+				anchors,
+				...(input.skipDiskWrite !== undefined
+					? { skipDiskWrite: input.skipDiskWrite }
+					: {}),
+			});
+			if (built.status === "failed") {
+				return cleanupAndFail(built.error ?? "spill failed");
+			}
+			if (built.writtenHostPath) {
+				createdFiles.push(built.writtenHostPath);
+			}
+			const fitted =
+				fitCtxPtrHeader(
+					built.record,
+					Math.max(256, runBudget - sepBytes - 128),
+				) ?? fitCtxPtrHeader(built.record, runBudget);
+			if (!fitted) {
+				return cleanupAndFail("ctx_ptr header exceeds allocated run budget");
+			}
+			const view = assembleSpillView({
+				headerLine: fitted.headerLine,
+				rawText: run.joinedText,
+				ptr: fitted.record.ptr,
+				rawBytes: run.rawBytes,
+				budgetBytes: runBudget,
+				shouldFold,
+				...(input.extraAnchorPatterns
+					? { extraPatterns: input.extraAnchorPatterns }
+					: {}),
+				...(input.extraErrorRx ? { extraErrorRx: input.extraErrorRx } : {}),
+			});
+			replacementByRun.set(rIdx, view);
+		}
+	} else {
+		const stubBytes = Buffer.byteLength(MULTI_RUN_STUB, "utf8");
+		const secondaryCount = spillRunIndices.length - 1;
+		const primaryBudget = remainingBudget - secondaryCount * stubBytes;
+		const primaryRunIdx = spillRunIndices[0];
+		if (primaryRunIdx === undefined || primaryBudget <= 0) {
+			return cleanupAndFail("insufficient budget for combined mixed spill");
+		}
+		const combinedSpilled = spillRunIndices
+			.map((rIdx) => `---block-run:${rIdx}---\n${runs[rIdx]?.joinedText ?? ""}`)
+			.join("\n");
+		const combinedSpilledBuf = Buffer.from(combinedSpilled, "utf8");
+		const anchors = collectOutputAnchors(
+			combinedSpilled,
+			12,
+			input.extraAnchorPatterns ?? [],
+		);
+		const built = buildCtxPtrRecord({
+			rawData: combinedSpilledBuf,
+			turnIndex: input.turnIndex,
+			callId: `${input.callId}_mixed`,
+			...(input.spillDir ? { spillDir: input.spillDir } : {}),
+			...(input.displayDir ? { displayDir: input.displayDir } : {}),
+			...(input.sessionId ? { sessionId: input.sessionId } : {}),
+			...(input.flat !== undefined ? { flat: input.flat } : {}),
+			estTok: Math.ceil(combinedSpilled.length * rho),
+			gzRatio,
+			uniqLineRatio,
+			entropy: effectiveEntropy,
+			exitCode: input.exitCode ?? 0,
+			...(input.cmdSig ? { cmdSig: input.cmdSig } : {}),
+			anchors,
+			...(input.skipDiskWrite !== undefined
+				? { skipDiskWrite: input.skipDiskWrite }
+				: {}),
+		});
+		if (built.status === "failed") {
+			return cleanupAndFail(built.error ?? "spill failed");
+		}
+		if (built.writtenHostPath) {
+			createdFiles.push(built.writtenHostPath);
+		}
+		const fitted =
+			fitCtxPtrHeader(
+				built.record,
+				Math.max(256, primaryBudget - sepBytes - 128),
+			) ?? fitCtxPtrHeader(built.record, primaryBudget);
+		if (!fitted) {
+			return cleanupAndFail("ctx_ptr header exceeds combined mixed budget");
+		}
+		const primaryView = assembleSpillView({
+			headerLine: fitted.headerLine,
+			rawText: combinedSpilled,
+			ptr: fitted.record.ptr,
+			rawBytes: combinedSpilledBuf.length,
+			budgetBytes: primaryBudget,
+			shouldFold,
+			...(input.extraAnchorPatterns
+				? { extraPatterns: input.extraAnchorPatterns }
+				: {}),
+			...(input.extraErrorRx ? { extraErrorRx: input.extraErrorRx } : {}),
+		});
+		replacementByRun.set(primaryRunIdx, primaryView);
+		for (let k = 1; k < spillRunIndices.length; k += 1) {
+			const rIdx = spillRunIndices[k];
+			if (rIdx !== undefined) replacementByRun.set(rIdx, MULTI_RUN_STUB);
+		}
+	}
+
+	const nextBlocks: Record<string, unknown>[] = [];
+	const runByStart = new Map<number, { rIdx: number; run: TextRun }>();
+	for (let rIdx = 0; rIdx < runs.length; rIdx += 1) {
+		const run = runs[rIdx];
+		if (run) runByStart.set(run.startIdx, { rIdx, run });
+	}
+	let cursor = 0;
+	while (cursor < input.blocks.length) {
+		const entry = runByStart.get(cursor);
+		if (entry) {
+			const replaced = replacementByRun.get(entry.rIdx);
+			if (replaced !== undefined) {
+				nextBlocks.push({ type: "text", text: replaced });
+			} else {
+				for (const orig of entry.run.blocks) {
+					nextBlocks.push({ ...orig });
+				}
+			}
+			cursor = entry.run.endIdx + 1;
+		} else {
+			const nonText = input.blocks[cursor];
+			if (nonText) nextBlocks.push({ ...nonText });
+			cursor += 1;
+		}
+	}
+
+	return {
+		spilled: true,
+		bypassed: false,
+		blocks: nextBlocks,
+		writtenHostPaths: createdFiles,
+		budgetBytes: totalBudgetBytes,
 		kv_reprefill_tok: 0,
 	};
 }

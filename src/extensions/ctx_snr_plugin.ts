@@ -11,7 +11,7 @@ import {
 	type RuntimeConfigInput,
 	resolveRuntimeConfig,
 } from "../core/config.ts";
-import { admitToolOutput } from "../engines/admission.ts";
+import { admitMixedToolBlocks, admitToolOutput } from "../engines/admission.ts";
 import {
 	type AssistantMessageLike,
 	type BoundaryDraftEntry,
@@ -107,6 +107,9 @@ export interface CtxPluginState {
 	pendingDeltaChars: number;
 	accChars: number;
 	telemetryBaselineValid: boolean;
+	inTurn: boolean;
+	pendingInputForNextBoundary: boolean;
+	prevContextEntriesCount: number;
 	readonly cmdSigByCallId: Map<string, string>;
 }
 
@@ -246,43 +249,25 @@ export function handleToolResult(
 
 	const hasNonText = event.content.some((p) => p.type !== "text");
 	if (hasNonText) {
-		let spilledAny = false;
-		const nextContent: Record<string, unknown>[] = [];
-		for (let idx = 0; idx < event.content.length; idx += 1) {
-			const part = event.content[idx];
-			if (!part) continue;
-			if (part.type !== "text" || typeof part.text !== "string") {
-				nextContent.push({ ...part });
-				continue;
-			}
-			const admitted = admitToolOutput({
-				rawText: part.text,
-				turnIndex: state.turnIndex,
-				callId: `${event.toolCallId}_b${idx}`,
-				policy: state.config.ctx,
-				occupancy,
-				...(state.telemetryState
-					? { rhoHat: state.telemetryState.rhoHat }
-					: {}),
-				exitCode,
-				cmdSig,
-				sessionId,
-				...(state.config.spillDir ? { spillDir: state.config.spillDir } : {}),
-				...(state.config.displaySpillDir
-					? { displayDir: state.config.displaySpillDir }
-					: {}),
-				extraAnchorPatterns: state.config.extraAnchorPatterns,
-			});
-			if (admitted.spilled) {
-				spilledAny = true;
-				nextContent.push({ ...part, text: admitted.text });
-			} else {
-				nextContent.push({ ...part });
-			}
-		}
-		if (!spilledAny) return undefined;
+		const mixed = admitMixedToolBlocks({
+			blocks: event.content,
+			turnIndex: state.turnIndex,
+			callId: event.toolCallId,
+			policy: state.config.ctx,
+			occupancy,
+			...(state.telemetryState ? { rhoHat: state.telemetryState.rhoHat } : {}),
+			exitCode,
+			cmdSig,
+			sessionId,
+			...(state.config.spillDir ? { spillDir: state.config.spillDir } : {}),
+			...(state.config.displaySpillDir
+				? { displayDir: state.config.displaySpillDir }
+				: {}),
+			extraAnchorPatterns: state.config.extraAnchorPatterns,
+		});
+		if (!mixed.spilled) return undefined;
 		return {
-			content: nextContent,
+			content: mixed.blocks,
 			...(event.details !== undefined ? { details: event.details } : {}),
 			...(rawStructured !== undefined
 				? { structuredContent: rawStructured }
@@ -336,10 +321,19 @@ export function handleTurnEnd(
 			readonly continue: boolean;
 	  }
 	| undefined {
+	const hadQueuedInput = state.pendingInputForNextBoundary;
+	state.pendingInputForNextBoundary = false;
+	state.inTurn = false;
+	const ctxEntriesCount = event.context.contextEntries.length;
+	const externallyShrank =
+		state.prevContextEntriesCount > 0 &&
+		ctxEntriesCount < state.prevContextEntriesCount;
+
 	if (event.outcome === "aborted" || event.outcome === "error") {
 		state.telemetryBaselineValid = false;
 		state.pendingDeltaChars = 0;
 		state.accChars = 0;
+		state.prevContextEntriesCount = ctxEntriesCount;
 		return undefined;
 	}
 
@@ -361,6 +355,7 @@ export function handleTurnEnd(
 
 	// Causal pairing: current promptTok reflects turn k-1's post-admission toolResults.
 	const deltaTok =
+		!externallyShrank &&
 		state.telemetryBaselineValid &&
 		state.prevPromptTok > 0 &&
 		promptTok > state.prevPromptTok
@@ -410,8 +405,12 @@ export function handleTurnEnd(
 	state.telemetryState = plan.telemetryState;
 	state.nlState = plan.wrapupDecision.state;
 	state.prevPromptTok = promptTok + outputTok;
+	state.prevContextEntriesCount = ctxEntriesCount;
 	const cleanContinuation =
+		!hadQueuedInput &&
+		!externallyShrank &&
 		promptTok > 0 &&
+		event.entries.length === 0 &&
 		!plan.compactionPlan.triggered &&
 		plan.draftEntries.length === 0 &&
 		event.toolResults.length > 0;
@@ -486,6 +485,9 @@ export function ctxSnrPlugin(
 		pendingDeltaChars: 0,
 		accChars: 0,
 		telemetryBaselineValid: false,
+		inTurn: false,
+		pendingInputForNextBoundary: false,
+		prevContextEntriesCount: 0,
 		cmdSigByCallId: new Map(),
 	};
 
@@ -515,6 +517,9 @@ export function ctxSnrPlugin(
 		state.pendingDeltaChars = 0;
 		state.accChars = 0;
 		state.telemetryBaselineValid = false;
+		state.inTurn = false;
+		state.pendingInputForNextBoundary = false;
+		state.prevContextEntriesCount = 0;
 		state.cmdSigByCallId.clear();
 		state.currentModel = readModelContext(ctx, initialConfig?.model);
 		state.config = buildConfig(state.currentModel, initialConfig);
@@ -543,16 +548,25 @@ export function ctxSnrPlugin(
 	});
 
 	// Read-only hook: invalidate causal delta baseline on user interjection.
-	pi.on("input", () => {
+	pi.on("input", (event) => {
+		const ev = event as { streamingBehavior?: string } | undefined;
 		state.telemetryBaselineValid = false;
 		state.pendingDeltaChars = 0;
 		state.accChars = 0;
+		if (
+			state.inTurn ||
+			ev?.streamingBehavior === "steer" ||
+			ev?.streamingBehavior === "followUp"
+		) {
+			state.pendingInputForNextBoundary = true;
+		}
 		return undefined;
 	});
 
 	pi.on("turn_start", (event) => {
 		const ev = event as { turnIndex?: number };
 		state.turnIndex = ev.turnIndex ?? state.turnIndex;
+		state.inTurn = true;
 	});
 
 	pi.on("tool_call", (event) => {

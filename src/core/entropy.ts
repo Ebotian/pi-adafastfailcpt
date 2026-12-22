@@ -152,13 +152,11 @@ export function foldLowEntropyText(
 				})
 			: rleLines;
 
-	const sections: string[] = [];
-	if (hoistedErrors.length > 0) {
-		sections.push(`[hoisted_errors:${hoistedErrors.length}]`);
-		sections.push(...hoistedErrors);
-	}
-	sections.push(...bodyLines);
-	const folded = sections.join("\n");
+	const header =
+		hoistedErrors.length > 0
+			? `[hoisted_errors:${hoistedErrors.length}]\n${hoistedErrors.join("\n")}\n`
+			: "";
+	const folded = `${header}${bodyLines.join("\n")}`;
 	return sliceUtf8HeadTail(folded, maxBytes, separator);
 }
 

@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- Preserve explicit caller `timeout` verbatim in `wrapBashOperations` (fractional seconds intact, invalid `<= 0` passed through to host validation) while still filling `defaultBashSec` when omitted and clamping positive finite values to `maxBashSec` (Re-audit A).
+- Enforce a whole-message UTF-8 text budget across mixed text+image `toolResult` blocks via `admitMixedToolBlocks`, preserving short captions verbatim, image order/bytes intact, and rolling back created spill files on failure (Re-audit B).
+- Verify existing spill files remain readable and size-matched via `verifyExistingSpillReadable` (mapping `displayDir -> spillDir` with containment checks) before tombstoning inline slices (Re-audit C).
+- Recompute exact net token savings in `selectEpochActions` including actual tombstone lengths and `StateAnchor` overhead; reject net-expansion epochs and roll back newly written spill files (Re-audit D).
+- Track in-turn queued `input` (`steer`/`followUp`), other extensions' `event.entries` drafts, and external context shrinkage so contaminated prompt deltas never pollute EWMA density estimation (Re-audit E).
+- Require explicit network-probe/execution tool correlation before promoting URLs/addresses to `verified_addrs_urls`, and preserve full uncorrupted `write`/`edit` paths in `StateAnchor` (Re-audit F).
+- Remove spread `sections.push(...bodyLines)` in `foldLowEntropyText` so 150k+ line logs fold without stack overflow (Re-audit G).
+- Fit line-1 `CtxPtrRecord` headers inside allocated budgets via `fitCtxPtrHeader` before slicing only the body digest, failing closed with spill cleanup if even a minimal header cannot fit (Re-audit H).
 - Fail closed when spill persistence fails or `spillDir` is omitted without `skipDiskWrite: true`; preserve original output and skip history edits/reclaim credits on failure (#01).
 - Isolate spill files by `sessionId`, call-ID SHA-256 hash, and exclusive unique suffix so distinct sessions, normalized IDs (`a:b` vs `a/b`), and repeated spills never overwrite prior pointers (#02).
 - Preserve mixed text+image `toolResult` blocks, order, image bytes, and captions in-place during both fast admission and slow epoch compaction (#03).

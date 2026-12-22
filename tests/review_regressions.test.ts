@@ -409,7 +409,27 @@ describe("review regressions (#01-#12)", () => {
 				toolName: "write",
 				isError: false,
 				content: [
-					{ type: "text", text: "wrote ok https://example.valid/final" },
+					{ type: "text", text: "wrote ok https://example.valid/draft" },
+				],
+			}),
+			makeEntry("probe_req", {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "bash",
+						id: "p_ok",
+						arguments: { command: "curl -fsSI https://example.valid/final" },
+					},
+				],
+			}),
+			makeEntry("probe_res", {
+				role: "toolResult",
+				toolCallId: "p_ok",
+				toolName: "bash",
+				isError: false,
+				content: [
+					{ type: "text", text: "HTTP/2 200 https://example.valid/final" },
 				],
 			}),
 		];
@@ -439,6 +459,9 @@ describe("review regressions (#01-#12)", () => {
 		]);
 		expect(withRetry.mentioned_addrs_urls).toContain(
 			"https://example.invalid/draft",
+		);
+		expect(withRetry.mentioned_addrs_urls).toContain(
+			"https://example.valid/draft",
 		);
 	});
 

@@ -12,6 +12,8 @@ import {
 	buildCtxPtrRecord,
 	CTX_PTR_MARKER,
 	type CtxPtrRecord,
+	removeSpillFile,
+	verifyExistingSpillReadable,
 } from "../core/spill.ts";
 import {
 	type DynamicBand,
@@ -116,6 +118,7 @@ export type EpochSkipReason =
 	| "none"
 	| "below_trigger"
 	| "insufficient_reclaimable"
+	| "insufficient_net_reclaim"
 	| "spill_failed"
 	| "turn_not_continuing";
 
@@ -353,6 +356,69 @@ export function rankEvictionCandidates(
 	return scored.sort((a, b) => b.priority - a.priority);
 }
 
+const NETWORK_PROBE_RX =
+	/\b(?:curl|wget|xh|http|nc|ncat|nmap|dig|host|nslookup|fetch)\b/i;
+
+function extractUrlHost(rawUrl: string): string | null {
+	try {
+		return new URL(rawUrl).hostname || null;
+	} catch {
+		return null;
+	}
+}
+
+function isNetworkVerificationCall(
+	meta: { readonly name: string; readonly command: string } | undefined,
+	url: string,
+): boolean {
+	if (!meta) return false;
+	if (
+		meta.name === "webfetch" ||
+		meta.name === "web_fetch" ||
+		meta.name === "fetch"
+	) {
+		return true;
+	}
+	if (
+		(meta.name === "bash" || meta.name === "codemode") &&
+		NETWORK_PROBE_RX.test(meta.command)
+	) {
+		if (meta.command.includes(url)) return true;
+		const host = extractUrlHost(url);
+		if (host && meta.command.includes(host)) return true;
+	}
+	return false;
+}
+
+function isExecInspectionCall(
+	meta: { readonly name: string; readonly command: string } | undefined,
+): boolean {
+	return (
+		meta !== undefined &&
+		(meta.name === "bash" || meta.name === "codemode" || meta.name === "cm_pty")
+	);
+}
+
+function estimateBlocksTokens(
+	blocks: readonly Record<string, unknown>[],
+	rhoHat: number,
+): number {
+	let total = 0;
+	for (const b of blocks) {
+		if (b.type === "thinking" && typeof b.thinking === "string") {
+			total += Math.ceil(b.thinking.length * rhoHat);
+		} else if (b.type === "text" && typeof b.text === "string") {
+			total += Math.ceil(b.text.length * rhoHat);
+		} else if (b.type === "toolCall") {
+			total += Math.ceil(
+				JSON.stringify({ name: b.name, arguments: b.arguments }).length *
+					rhoHat,
+			);
+		}
+	}
+	return total;
+}
+
 export function buildStateAnchor(opts: {
 	readonly epoch: number;
 	readonly entries: readonly ProjectedEntryLike[];
@@ -372,6 +438,10 @@ export function buildStateAnchor(opts: {
 	const ptrs = new Set<string>(opts.compactedPtrs);
 	const cmdByCallId = new Map<string, string>();
 	const writePathByCallId = new Map<string, string>();
+	const toolMetaByCallId = new Map<
+		string,
+		{ readonly name: string; readonly command: string }
+	>();
 	const extra = opts.extraPatterns ?? [];
 
 	for (const entry of opts.entries) {
@@ -382,14 +452,23 @@ export function buildStateAnchor(opts: {
 					const name = typeof block.name === "string" ? block.name : "";
 					const args = isPlainRecord(block.arguments) ? block.arguments : {};
 					const id = typeof block.id === "string" ? block.id : "";
+					const rawCommand =
+						typeof args.command === "string"
+							? args.command
+							: typeof args.url === "string"
+								? args.url
+								: "";
+					if (id) {
+						toolMetaByCallId.set(id, { name, command: rawCommand });
+					}
 					if (
 						(name === "write" || name === "edit") &&
 						typeof args.path === "string" &&
 						id
 					) {
-						const safePath = args.path.slice(0, 80);
-						writePathByCallId.set(id, safePath);
-						cmdByCallId.set(id, `${name} ${safePath}`.slice(0, 80));
+						// Preserve full path; if over budget, trimming drops the whole entry.
+						writePathByCallId.set(id, args.path);
+						cmdByCallId.set(id, `${name} ${args.path}`.slice(0, 80));
 					}
 					if (name === "bash" && typeof args.command === "string" && id) {
 						cmdByCallId.set(
@@ -410,6 +489,7 @@ export function buildStateAnchor(opts: {
 				const existing = parseExistingCtxPtr(text);
 				const isError = msg.isError === true;
 				const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+				const meta = callId ? toolMetaByCallId.get(callId) : undefined;
 				if (existing) {
 					ptrs.add(existing.ptr);
 				}
@@ -433,18 +513,22 @@ export function buildStateAnchor(opts: {
 							filesWritten.add(writtenPath);
 						}
 					}
-					if (existing) {
-						const target =
-							existing.exit_code === 0 ? verifiedAddrsUrls : mentionedAddrsUrls;
-						for (const a of existing.anchors) {
-							if (a.startsWith("0x") || a.startsWith("http")) {
-								target.add(a);
-							}
-						}
-					} else {
-						for (const a of extractGenericAnchors(text, 4, extra)) {
-							if (a.startsWith("0x") || a.startsWith("http")) {
+					const resultAnchors = existing
+						? existing.anchors
+						: extractGenericAnchors(text, 4, extra);
+					const execOk = existing ? existing.exit_code === 0 : true;
+					for (const a of resultAnchors) {
+						if (a.startsWith("http")) {
+							if (execOk && isNetworkVerificationCall(meta, a)) {
 								verifiedAddrsUrls.add(a);
+							} else {
+								mentionedAddrsUrls.add(a);
+							}
+						} else if (a.startsWith("0x")) {
+							if (execOk && isExecInspectionCall(meta)) {
+								verifiedAddrsUrls.add(a);
+							} else {
+								mentionedAddrsUrls.add(a);
 							}
 						}
 					}
@@ -710,11 +794,15 @@ export function selectEpochActions(opts: {
 						kept.length > 0
 							? kept
 							: [{ type: "text", text: "[thinking compacted]" }];
-					thinkCandidates.push({
-						entryId: entry.sourceEntry.id,
-						reclaimTok: est.thinking,
-						strippedContent,
-					});
+					const actualThinkReclaim =
+						est.total - estimateBlocksTokens(strippedContent, rhoHat);
+					if (actualThinkReclaim > 0) {
+						thinkCandidates.push({
+							entryId: entry.sourceEntry.id,
+							reclaimTok: actualThinkReclaim,
+							strippedContent,
+						});
+					}
 				}
 			}
 		} else if (primary.role === "toolResult" && age >= policy.minToolAge) {
@@ -733,6 +821,14 @@ export function selectEpochActions(opts: {
 					}
 					const blockPtr = parseExistingCtxPtr(block.text);
 					if (blockPtr) {
+						const isReadable = verifyExistingSpillReadable(blockPtr, {
+							...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+							...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+							...(opts.skipDiskWrite !== undefined
+								? { skipDiskWrite: opts.skipDiskWrite }
+								: {}),
+						});
+						if (!isReadable) continue;
 						existingPtrPaths.push(blockPtr.ptr);
 					}
 					const isAlreadyBlockTombstone =
@@ -790,6 +886,14 @@ export function selectEpochActions(opts: {
 			const rawText = extractText(primary.content);
 			const existingPtr = parseExistingCtxPtr(rawText);
 			if (existingPtr) {
+				const isReadable = verifyExistingSpillReadable(existingPtr, {
+					...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+					...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+					...(opts.skipDiskWrite !== undefined
+						? { skipDiskWrite: opts.skipDiskWrite }
+						: {}),
+				});
+				if (!isReadable) continue;
 				existingPtrPaths.push(existingPtr.ptr);
 			}
 			const isAlreadyTombstone =
@@ -872,8 +976,8 @@ export function selectEpochActions(opts: {
 	const strippedThinkIds: string[] = [];
 	const evictedToolIds: string[] = [];
 	const compactedPtrs: string[] = [...existingPtrPaths];
-	let projectedTok = currentTok;
-	let reclaimedTok = 0;
+	const createdFiles: string[] = [];
+	let rawEditsReclaimedTok = 0;
 
 	for (const tc of thinkCandidates) {
 		edits.push({
@@ -882,24 +986,31 @@ export function selectEpochActions(opts: {
 			replacement: { content: tc.strippedContent },
 		});
 		strippedThinkIds.push(tc.entryId);
-		projectedTok -= tc.reclaimTok;
-		reclaimedTok += tc.reclaimTok;
+		rawEditsReclaimedTok += tc.reclaimTok;
 	}
 
 	const ranked = rankEvictionCandidates(toolCandidates);
 	for (const cand of ranked) {
-		if (projectedTok <= opts.band.targetLowTok) break;
+		if (
+			currentTok - rawEditsReclaimedTok + STATE_ANCHOR_MAX_TOK <=
+				opts.band.targetLowTok &&
+			rawEditsReclaimedTok - STATE_ANCHOR_MAX_TOK >= opts.band.minReclaimTok
+		) {
+			break;
+		}
 		if (cand.originalBlocks && cand.compactBlockIndices) {
 			const nextContent: Record<string, unknown>[] = cand.originalBlocks.map(
 				(b) => ({ ...b }),
 			);
 			let compactedAny = false;
 			let actualReclaim = 0;
+			const blockCreatedFiles: string[] = [];
 			for (const idx of cand.compactBlockIndices) {
 				const origBlock = cand.originalBlocks[idx];
 				if (!origBlock || typeof origBlock.text !== "string") continue;
 				const blockText = origBlock.text;
 				let blockPtr = parseExistingCtxPtr(blockText);
+				let writtenHostPath: string | null = null;
 				if (!blockPtr) {
 					const blockGz = computeGzRatio(blockText);
 					const blockUniq = computeUniqLineRatio(blockText);
@@ -928,26 +1039,39 @@ export function selectEpochActions(opts: {
 					if (built.status === "failed") {
 						continue;
 					}
+					writtenHostPath = built.writtenHostPath;
 					blockPtr = built.record;
 				}
-				nextContent[idx] = { type: "text", text: formatTombstone(blockPtr) };
+				const tombstoneText = formatTombstone(blockPtr);
+				const beforeTok = Math.ceil(blockText.length * rhoHat);
+				const afterTok = Math.ceil(tombstoneText.length * rhoHat);
+				const blockNet = beforeTok - afterTok;
+				if (blockNet <= 0) {
+					removeSpillFile(writtenHostPath);
+					continue;
+				}
+				if (writtenHostPath) blockCreatedFiles.push(writtenHostPath);
+				nextContent[idx] = { type: "text", text: tombstoneText };
 				compactedPtrs.push(blockPtr.ptr);
-				const blockTok = Math.ceil(blockText.length * rhoHat);
-				actualReclaim += Math.max(0, blockTok - TOMBSTONE_EST_TOK);
+				actualReclaim += blockNet;
 				compactedAny = true;
 			}
-			if (!compactedAny) continue;
+			if (!compactedAny) {
+				for (const f of blockCreatedFiles) removeSpillFile(f);
+				continue;
+			}
+			createdFiles.push(...blockCreatedFiles);
 			edits.push({
 				type: "context_edit",
 				targetId: cand.entryId,
 				replacement: { content: nextContent },
 			});
 			evictedToolIds.push(cand.entryId);
-			projectedTok -= actualReclaim;
-			reclaimedTok += actualReclaim;
+			rawEditsReclaimedTok += actualReclaim;
 			continue;
 		}
 		let ptr = cand.existingPtr;
+		let writtenHostPath: string | null = null;
 		if (!ptr) {
 			const anchors = extractGenericAnchors(cand.rawText, 12, extra);
 			const built = buildCtxPtrRecord({
@@ -972,20 +1096,30 @@ export function selectEpochActions(opts: {
 			if (built.status === "failed") {
 				continue;
 			}
+			writtenHostPath = built.writtenHostPath;
 			ptr = built.record;
 		}
+		const tombstoneText = formatTombstone(ptr);
+		const beforeTok = Math.ceil(cand.rawText.length * rhoHat);
+		const afterTok = Math.ceil(tombstoneText.length * rhoHat);
+		const actualReclaim = beforeTok - afterTok;
+		if (actualReclaim <= 0) {
+			removeSpillFile(writtenHostPath);
+			continue;
+		}
+		if (writtenHostPath) createdFiles.push(writtenHostPath);
 		edits.push({
 			type: "context_edit",
 			targetId: cand.entryId,
-			replacement: { content: [{ type: "text", text: formatTombstone(ptr) }] },
+			replacement: { content: [{ type: "text", text: tombstoneText }] },
 		});
 		evictedToolIds.push(cand.entryId);
 		compactedPtrs.push(ptr.ptr);
-		projectedTok -= cand.reclaimTok;
-		reclaimedTok += cand.reclaimTok;
+		rawEditsReclaimedTok += actualReclaim;
 	}
 
 	if (edits.length === 0) {
+		for (const f of createdFiles) removeSpillFile(f);
 		return {
 			triggered: false,
 			epoch: opts.epoch,
@@ -1017,14 +1151,34 @@ export function selectEpochActions(opts: {
 		content: JSON.stringify(stateAnchor),
 		display: false,
 	};
+	const anchorTok = Math.ceil(stateAnchorEntry.content.length * rhoHat);
+	const netReclaimedTok = rawEditsReclaimedTok - anchorTok;
+	if (netReclaimedTok <= 0 || netReclaimedTok < opts.band.minReclaimTok) {
+		for (const f of createdFiles) removeSpillFile(f);
+		return {
+			triggered: false,
+			epoch: opts.epoch,
+			currentTok,
+			projectedTok: currentTok,
+			reclaimableTok,
+			reclaimedTok: 0,
+			edits: [],
+			stateAnchorEntry: null,
+			stateAnchor: null,
+			evictedToolIds: [],
+			strippedThinkIds: [],
+			compactedPtrs: [],
+			skipReason: "insufficient_net_reclaim",
+		};
+	}
 
 	return {
 		triggered: true,
 		epoch: nextEpoch,
 		currentTok,
-		projectedTok: Math.max(0, projectedTok),
+		projectedTok: Math.max(0, currentTok - netReclaimedTok),
 		reclaimableTok,
-		reclaimedTok,
+		reclaimedTok: netReclaimedTok,
 		edits,
 		stateAnchorEntry,
 		stateAnchor,
