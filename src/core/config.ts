@@ -1,0 +1,247 @@
+// L0: Continuous dimensionless knob normalization and model-metadata policy derivation.
+// Zero internal module imports.
+
+export const W_REF = 131_072;
+export const B_MIN = 4_096;
+export const B_0 = 16_384;
+export const B_CAP = 65_536;
+
+export interface ModelCostMetadata {
+	readonly input?: number;
+	readonly output?: number;
+	readonly cacheRead?: number;
+	readonly cacheWrite?: number;
+}
+
+export interface ModelCompatMetadata {
+	readonly requiresReasoningContentOnAssistantMessages?: boolean;
+	readonly requiresThinkingSignatures?: boolean;
+	readonly preserveThinkingBlocks?: boolean;
+	readonly [key: string]: unknown;
+}
+
+export interface ModelMetadataLike {
+	readonly id?: string;
+	readonly provider?: string;
+	readonly api?: string;
+	readonly contextWindow?: number;
+	readonly cost?: ModelCostMetadata;
+	readonly compat?: ModelCompatMetadata;
+}
+
+export interface HardCaps {
+	readonly defaultBashSec?: number;
+	readonly maxBashSec?: number;
+	readonly maxCodemodeMs?: number;
+	readonly sessionDeadlineSec?: number;
+}
+
+export interface CtxPolicy {
+	readonly contextWindow: number;
+	readonly pressure: number;
+	readonly kappa: number;
+	readonly uLow: number;
+	readonly uHigh: number;
+	readonly u0: number;
+	readonly tauU: number;
+	readonly gamma: number;
+	readonly bMin: number;
+	readonly bMax: number;
+	readonly keepRecentTurns: number;
+	readonly minToolAge: number;
+	readonly minToolTok: number;
+	readonly minReclaimTok: number;
+}
+
+export interface FailFastPolicy {
+	readonly strictness: number;
+	readonly phiCrit: number;
+	readonly wallHazardScale: number;
+	readonly priorMeanMs: number;
+	readonly priorStdMs: number;
+	readonly minSigmaMs: number;
+	readonly weibullK: number;
+	readonly hardCaps: HardCaps;
+}
+
+export interface RuntimeConfigInput {
+	readonly pressure?: number;
+	readonly strictness?: number;
+	readonly model?: ModelMetadataLike;
+	readonly hardCaps?: HardCaps;
+	readonly spillDir?: string;
+	readonly displaySpillDir?: string;
+	readonly extraAnchorPatterns?: readonly RegExp[];
+	readonly forcePruneThinking?: boolean;
+}
+
+export interface RuntimeConfig {
+	readonly pressure: number;
+	readonly strictness: number;
+	readonly model: ModelMetadataLike | undefined;
+	readonly ctx: CtxPolicy;
+	readonly failFast: FailFastPolicy;
+	readonly hardCaps: HardCaps;
+	readonly spillDir: string | undefined;
+	readonly displaySpillDir: string | undefined;
+	readonly extraAnchorPatterns: readonly RegExp[];
+	readonly forcePruneThinking: boolean;
+}
+
+export function clampUnit(x: number): number {
+	if (!Number.isFinite(x)) return 0;
+	if (x <= 0) return 0;
+	if (x >= 1) return 1;
+	return x;
+}
+
+export function sigmoid(x: number): number {
+	if (!Number.isFinite(x)) {
+		return x > 0 ? 1 : 0;
+	}
+	if (x >= 0) {
+		const e = Math.exp(-x);
+		return 1 / (1 + e);
+	}
+	const e = Math.exp(x);
+	return e / (1 + e);
+}
+
+function sanitizePositiveFinite(val: number | undefined): number | undefined {
+	if (val === undefined || !Number.isFinite(val) || val <= 0) {
+		return undefined;
+	}
+	return val;
+}
+
+function sanitizeHardCaps(raw?: HardCaps): HardCaps {
+	if (!raw) return {};
+	const defaultBashSec = sanitizePositiveFinite(raw.defaultBashSec);
+	const maxBashSec = sanitizePositiveFinite(raw.maxBashSec);
+	const maxCodemodeMs = sanitizePositiveFinite(raw.maxCodemodeMs);
+	const sessionDeadlineSec = sanitizePositiveFinite(raw.sessionDeadlineSec);
+	return {
+		...(defaultBashSec !== undefined ? { defaultBashSec } : {}),
+		...(maxBashSec !== undefined ? { maxBashSec } : {}),
+		...(maxCodemodeMs !== undefined ? { maxCodemodeMs } : {}),
+		...(sessionDeadlineSec !== undefined ? { sessionDeadlineSec } : {}),
+	};
+}
+
+export function deriveCtxPolicy(input: {
+	readonly contextWindow?: number;
+	readonly cost?: ModelCostMetadata;
+	readonly pressure?: number;
+}): CtxPolicy {
+	const W =
+		input.contextWindow !== undefined &&
+		Number.isFinite(input.contextWindow) &&
+		input.contextWindow > 0
+			? input.contextWindow
+			: W_REF;
+	const p = clampUnit(input.pressure ?? 0.5);
+
+	const cInput = input.cost?.input ?? 0;
+	const cCacheReadRaw = input.cost?.cacheRead ?? 0;
+	const cCacheRead =
+		Number.isFinite(cCacheReadRaw) && cCacheReadRaw >= 0 ? cCacheReadRaw : 0;
+	const kappa =
+		!Number.isFinite(cInput) || cInput <= 0
+			? 0
+			: clampUnit(1 - cCacheRead / cInput);
+
+	const rawUHigh =
+		0.65 + 0.16 * kappa * sigmoid(Math.log(W / W_REF)) - 0.16 * (p - 0.5);
+	const uHigh = Math.min(0.85, Math.max(0.5, rawUHigh));
+
+	const rawULow = uHigh - (0.28 + 0.08 * (1 - p));
+	const uLow = Math.min(uHigh - 0.12, Math.max(0.25, rawULow));
+
+	const rawBMax = Math.round(B_0 * Math.sqrt(W / W_REF) * (1.3 - 0.6 * p));
+	const bMax = Math.min(B_CAP, Math.max(B_MIN, rawBMax));
+
+	const u0 = Math.min(0.85, Math.max(0.4, 0.75 - 0.25 * p));
+	const tauU = 0.12;
+	const gamma = 0.6;
+	const keepRecentTurns = Math.max(2, Math.round(5 - 2 * p));
+	const minToolAge = Math.max(2, Math.round(5 - 2 * p));
+	const minToolTok = Math.round(800 - 400 * p);
+	const minReclaimTok = Math.round(
+		Math.max(12_000, Math.min(80_000, (uHigh - uLow) * W * 0.25)),
+	);
+
+	return {
+		contextWindow: W,
+		pressure: p,
+		kappa,
+		uLow,
+		uHigh,
+		u0,
+		tauU,
+		gamma,
+		bMin: B_MIN,
+		bMax,
+		keepRecentTurns,
+		minToolAge,
+		minToolTok,
+		minReclaimTok,
+	};
+}
+
+export function deriveFailFastPolicy(input: {
+	readonly strictness?: number;
+	readonly hardCaps?: HardCaps;
+}): FailFastPolicy {
+	const s = clampUnit(input.strictness ?? 0.3);
+	const phiCrit = Number((1.5 + 4.5 * (1 - s)).toFixed(4));
+	const wallHazardScale = Number((0.4 + 2.6 * (1 - s)).toFixed(4));
+	const priorMeanMs = Math.round(1_200 + 1_600 * (1 - s));
+	const priorStdMs = Math.round(3_500 + 5_700 * (1 - s));
+	const minSigmaMs = Math.round(1_500 + 2_200 * (1 - s));
+	const hardCaps = sanitizeHardCaps(input.hardCaps);
+
+	return {
+		strictness: s,
+		phiCrit,
+		wallHazardScale,
+		priorMeanMs,
+		priorStdMs,
+		minSigmaMs,
+		weibullK: 2.0,
+		hardCaps,
+	};
+}
+
+export function resolveRuntimeConfig(
+	input: RuntimeConfigInput = {},
+): RuntimeConfig {
+	const pressure = clampUnit(input.pressure ?? 0.5);
+	const strictness = clampUnit(input.strictness ?? 0.3);
+	const hardCaps = sanitizeHardCaps(input.hardCaps);
+	const ctx = deriveCtxPolicy({
+		...(input.model?.contextWindow !== undefined
+			? { contextWindow: input.model.contextWindow }
+			: {}),
+		...(input.model?.cost !== undefined ? { cost: input.model.cost } : {}),
+		pressure,
+	});
+	const failFast = deriveFailFastPolicy({
+		strictness,
+		hardCaps,
+	});
+
+	return {
+		pressure,
+		strictness,
+		model: input.model,
+		ctx,
+		failFast,
+		hardCaps,
+		spillDir: input.spillDir?.trim() || undefined,
+		displaySpillDir: input.displaySpillDir?.trim() || undefined,
+		extraAnchorPatterns: input.extraAnchorPatterns
+			? [...input.extraAnchorPatterns]
+			: [],
+		forcePruneThinking: input.forcePruneThinking === true,
+	};
+}

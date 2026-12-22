@@ -1,0 +1,54 @@
+{
+	"name": "pi-adafastfailcpt",
+	"version": "0.1.0",
+	"description": "Adaptive fast-fail (Phi-accrual survival watchdog) and model-aware Context-SNR compaction extensions for Pi",
+	"type": "module",
+	"license": "MIT",
+	"author": "Ebotian",
+	"keywords": [
+		"pi-package",
+		"pi",
+		"fail-fast",
+		"context-compaction",
+		"context-snr",
+		"kv-cache",
+		"phi-accrual",
+		"adaptive"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Ebotian/pi-adafastfailcpt.git"
+	},
+	"homepage": "https://github.com/Ebotian/pi-adafastfailcpt#readme",
+	"bugs": {
+		"url": "https://github.com/Ebotian/pi-adafastfailcpt/issues"
+	},
+	"files": [
+		"src",
+		"README.md",
+		"CHANGELOG.md",
+		"LICENSE"
+	],
+	"exports": {
+		".": "./src/index.ts",
+		"./ctx-snr": "./src/extensions/ctx_snr_plugin.ts",
+		"./fail-fast": "./src/extensions/fail_fast_plugin.ts"
+	},
+	"pi": {
+		"extensions": [
+			"./src/extensions/ctx_snr_plugin.ts",
+			"./src/extensions/fail_fast_plugin.ts"
+		],
+		"image": "https://img.shields.io/badge/Pi-adafastfailcpt-2D6A4F"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
+	},
+	"scripts": {
+		"test": "bun test tests/",
+		"lint": "bunx @biomejs/biome check .",
+		"check:dag": "bun scripts/check_dag.ts",
+		"check:pack": "npm pack --dry-run",
+		"check": "bun run lint && bun run check:dag && bun run test && bun run check:pack"
+	}
+}

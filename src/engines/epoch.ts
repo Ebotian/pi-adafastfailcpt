@@ -1,0 +1,933 @@
+// L2: Slow-timescale (s, S) impulse compaction, ACT-R-inspired retention utility
+// eviction ranking, deterministic StateAnchor synthesis, and generalized NL recovery.
+// Module deps: mod.entropy, mod.spill, mod.telemetry ONLY (NO import from mod.config!).
+
+import {
+	computeEffectiveEntropy,
+	computeGzRatio,
+	computeUniqLineRatio,
+	extractGenericAnchors,
+} from "../core/entropy.ts";
+import {
+	buildCtxPtrRecord,
+	CTX_PTR_MARKER,
+	type CtxPtrRecord,
+} from "../core/spill.ts";
+import {
+	type DynamicBand,
+	initTelemetryState,
+	type ModelMetadataLike,
+	observeTurnTelemetry,
+	type TelemetryState,
+} from "../estimators/telemetry.ts";
+
+export type { DynamicBand, ModelMetadataLike, TelemetryState };
+
+export const STATE_ANCHOR_MAX_TOK = 400;
+export const TOMBSTONE_EST_TOK = 150;
+export const NL_WRAPUP_OFFSET_SEC = 90;
+export const NL_MAX_RECOVERIES_PER_INCIDENT = 1;
+export const NL_BUDGET_CUE =
+	"output_budget=0; action=conclude_concisely_or_emit_minimal_tool";
+export const NL_DEADLINE_CUE =
+	"session_time_remaining<=90s; action=submit_best_result_and_conclude";
+
+const TOOLS_REQUIRING_ARGS = new Set([
+	"bash",
+	"codemode",
+	"read",
+	"write",
+	"edit",
+	"cm_pty",
+	"grep",
+	"find",
+]);
+
+export type NlBudgetPhase = "ACTIVE" | "SOFT_CONCLUDE" | "HARD_STOP";
+
+export interface NlWrapupState {
+	readonly phase: NlBudgetPhase;
+	readonly incidentRecoveries: number;
+}
+
+export interface AssistantContentBlockLike {
+	readonly type: string;
+	readonly text?: string;
+	readonly thinking?: string;
+	readonly id?: string;
+	readonly name?: string;
+	readonly arguments?: unknown;
+	readonly [key: string]: unknown;
+}
+
+export interface SessionMessageLike {
+	readonly role: string;
+	readonly stopReason?: string;
+	readonly isError?: boolean;
+	readonly toolCallId?: string;
+	readonly toolName?: string;
+	readonly content?: string | readonly AssistantContentBlockLike[];
+	readonly [key: string]: unknown;
+}
+
+export interface AssistantMessageLike {
+	readonly role: string;
+	readonly stopReason?: string;
+	readonly content?: readonly AssistantContentBlockLike[];
+}
+
+export interface ProjectedEntryLike {
+	readonly sourceEntry: {
+		readonly id: string;
+		readonly type: string;
+		readonly message?: SessionMessageLike;
+		readonly [key: string]: unknown;
+	};
+	readonly messages: readonly SessionMessageLike[];
+}
+
+export interface BoundaryCustomMessage {
+	readonly type: "custom_message";
+	readonly customType: string;
+	readonly content: string;
+	readonly display: false;
+}
+
+export interface BoundaryContextEdit {
+	readonly type: "context_edit";
+	readonly targetId: string;
+	readonly replacement: {
+		readonly content: readonly Record<string, unknown>[];
+	} | null;
+}
+
+export type BoundaryDraftEntry = BoundaryCustomMessage | BoundaryContextEdit;
+
+export interface StateAnchor {
+	readonly epoch: number;
+	readonly files_written: string[];
+	readonly verified_addrs_urls: string[];
+	readonly failed_cmds: string[];
+	readonly compacted_ptrs: string[];
+}
+
+export interface EvictionCandidate {
+	readonly entryId: string;
+	readonly turn: number;
+	readonly age: number;
+	readonly tokens: number;
+	readonly reclaimTok: number;
+	readonly rawText: string;
+	readonly callId: string;
+	readonly cmdSig: string;
+	readonly isError: boolean;
+	readonly existingPtr: CtxPtrRecord | null;
+	readonly gzRatio: number;
+	readonly uniqLineRatio: number;
+	readonly effectiveEntropy: number;
+	readonly refCountRecent: number;
+}
+
+export interface RankedEvictionCandidate extends EvictionCandidate {
+	readonly utility: number;
+	readonly priority: number;
+}
+
+export interface EpochSelectionResult {
+	readonly triggered: boolean;
+	readonly epoch: number;
+	readonly currentTok: number;
+	readonly projectedTok: number;
+	readonly reclaimableTok: number;
+	readonly reclaimedTok: number;
+	readonly edits: readonly BoundaryContextEdit[];
+	readonly stateAnchorEntry: BoundaryCustomMessage | null;
+	readonly stateAnchor: StateAnchor | null;
+	readonly evictedToolIds: readonly string[];
+	readonly strippedThinkIds: readonly string[];
+	readonly compactedPtrs: readonly string[];
+}
+
+export interface NlWrapupDecision {
+	readonly state: NlWrapupState;
+	readonly entries: readonly BoundaryCustomMessage[];
+	readonly continue: boolean;
+	readonly triggered: "none" | "budget" | "deadline";
+}
+
+export interface TurnBoundaryPlan {
+	readonly telemetryState: TelemetryState;
+	readonly band: DynamicBand;
+	readonly occupancy: number;
+	readonly compactionPlan: EpochSelectionResult;
+	readonly wrapupDecision: NlWrapupDecision;
+	readonly draftEntries: readonly BoundaryDraftEntry[];
+	readonly continue: boolean;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractText(
+	content: string | readonly AssistantContentBlockLike[] | undefined,
+): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const b of content) {
+		if (b.type === "text" && typeof b.text === "string") {
+			parts.push(b.text);
+		}
+	}
+	return parts.join("\n");
+}
+
+function parseExistingCtxPtr(text: string): CtxPtrRecord | null {
+	const firstLine = text.split("\n", 1)[0] ?? "";
+	if (!firstLine.includes(CTX_PTR_MARKER)) return null;
+	try {
+		const parsed: unknown = JSON.parse(firstLine);
+		if (!isPlainRecord(parsed) || typeof parsed.ptr !== "string") return null;
+		const gz = typeof parsed.gz_ratio === "number" ? parsed.gz_ratio : 1;
+		const uniq =
+			typeof parsed.uniq_line_ratio === "number" ? parsed.uniq_line_ratio : 1;
+		return {
+			ctx_ptr: true,
+			ptr: parsed.ptr,
+			bytes: typeof parsed.bytes === "number" ? parsed.bytes : 0,
+			est_tok: typeof parsed.est_tok === "number" ? parsed.est_tok : 0,
+			gz_ratio: gz,
+			uniq_line_ratio: uniq,
+			entropy:
+				typeof parsed.entropy === "number"
+					? parsed.entropy
+					: computeEffectiveEntropy(gz, uniq),
+			exit_code: typeof parsed.exit_code === "number" ? parsed.exit_code : 0,
+			cmd_sig: typeof parsed.cmd_sig === "string" ? parsed.cmd_sig : "",
+			anchors: Array.isArray(parsed.anchors)
+				? parsed.anchors.filter((a): a is string => typeof a === "string")
+				: [],
+			restore: typeof parsed.restore === "string" ? parsed.restore : "",
+		};
+	} catch {
+		return null;
+	}
+}
+
+function formatTombstone(rec: CtxPtrRecord): string {
+	const compact: CtxPtrRecord = {
+		...rec,
+		cmd_sig: rec.cmd_sig.slice(0, 80),
+		anchors: rec.anchors.slice(0, 5),
+	};
+	return JSON.stringify(compact);
+}
+
+function estimateMsgTokens(
+	msg: SessionMessageLike,
+	rhoHat: number,
+): {
+	readonly total: number;
+	readonly thinking: number;
+	readonly actionText: string;
+} {
+	const est = (s: string) => Math.ceil(s.length * rhoHat);
+	if (typeof msg.content === "string") {
+		const t = est(msg.content);
+		return {
+			total: t,
+			thinking: 0,
+			actionText: msg.role === "assistant" ? msg.content : "",
+		};
+	}
+	if (!Array.isArray(msg.content)) {
+		return { total: 0, thinking: 0, actionText: "" };
+	}
+	let total = 0;
+	let thinking = 0;
+	const actionParts: string[] = [];
+	for (const b of msg.content) {
+		if (b.type === "thinking" && typeof b.thinking === "string") {
+			const t = est(b.thinking);
+			total += t;
+			thinking += t;
+		} else if (b.type === "text" && typeof b.text === "string") {
+			total += est(b.text);
+			if (msg.role === "assistant") actionParts.push(b.text);
+		} else if (b.type === "toolCall") {
+			const serialized = JSON.stringify({
+				name: b.name,
+				arguments: b.arguments,
+			});
+			total += est(serialized);
+			actionParts.push(serialized);
+		}
+	}
+	return {
+		total,
+		thinking,
+		actionText: actionParts.join("\n"),
+	};
+}
+
+function isTruncatedOrEmptyToolCall(message: AssistantMessageLike): boolean {
+	if (message.role !== "assistant") return false;
+	if (message.stopReason === "length") return true;
+	if (!Array.isArray(message.content)) return false;
+	for (const block of message.content) {
+		if (block.type !== "toolCall") continue;
+		const toolName = typeof block.name === "string" ? block.name : "";
+		if (!TOOLS_REQUIRING_ARGS.has(toolName)) continue;
+		if (block.arguments === undefined || block.arguments === null) return true;
+		if (
+			isPlainRecord(block.arguments) &&
+			Object.keys(block.arguments).length === 0
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * ACT-R-inspired unnormalized retention utility score U_ret(i) > 0
+ * (not a calibrated probability in [0, 1]).
+ */
+export function scoreRetentionUtility(params: {
+	readonly age: number;
+	readonly refCountRecent: number;
+	readonly isError: boolean;
+	readonly effectiveEntropy: number;
+	readonly tauA?: number;
+	readonly eta?: number;
+	readonly alphaRef?: number;
+	readonly betaErr?: number;
+	readonly gamma?: number;
+}): number {
+	const tauA = params.tauA ?? 3.0;
+	const eta = params.eta ?? 1.2;
+	const alphaRef = params.alphaRef ?? 2.0;
+	const betaErr = params.betaErr ?? 3.0;
+	const gamma = params.gamma ?? 0.6;
+	const age = Math.max(0, params.age);
+	const refs = Math.max(0, params.refCountRecent);
+	const h = Math.min(1, Math.max(0.05, params.effectiveEntropy));
+
+	const recency = (1 + age / Math.max(0.1, tauA)) ** -eta;
+	const salience =
+		(1 + alphaRef * refs) * (1 + betaErr * (params.isError ? 1 : 0));
+	const info = h ** gamma;
+	return Math.max(1e-9, recency * salience * info);
+}
+
+export function rankEvictionCandidates(
+	candidates: readonly EvictionCandidate[],
+	beta = 1.0,
+): RankedEvictionCandidate[] {
+	const scored = candidates.map((cand) => {
+		const utility = scoreRetentionUtility({
+			age: cand.age,
+			refCountRecent: cand.refCountRecent,
+			isError: cand.isError,
+			effectiveEntropy: cand.effectiveEntropy,
+		});
+		const priority = Math.max(1, cand.tokens) ** beta / utility;
+		return {
+			...cand,
+			utility,
+			priority,
+		};
+	});
+	return scored.sort((a, b) => b.priority - a.priority);
+}
+
+export function buildStateAnchor(opts: {
+	readonly epoch: number;
+	readonly entries: readonly ProjectedEntryLike[];
+	readonly compactedPtrs: readonly string[];
+	readonly rhoHat: number;
+	readonly maxTok?: number;
+	readonly extraPatterns?: readonly RegExp[];
+}): StateAnchor {
+	const maxTok = opts.maxTok ?? STATE_ANCHOR_MAX_TOK;
+	const conservativeRho = Math.max(opts.rhoHat, 0.535);
+	const maxChars = Math.floor(maxTok / conservativeRho);
+
+	const filesWritten = new Set<string>();
+	const verifiedAddrsUrls = new Set<string>();
+	const failedCmds = new Set<string>();
+	const ptrs = new Set<string>(opts.compactedPtrs);
+	const cmdByCallId = new Map<string, string>();
+	const extra = opts.extraPatterns ?? [];
+
+	for (const entry of opts.entries) {
+		for (const msg of entry.messages) {
+			if (msg.role === "assistant" && Array.isArray(msg.content)) {
+				for (const block of msg.content) {
+					if (block.type !== "toolCall") continue;
+					const name = typeof block.name === "string" ? block.name : "";
+					const args = isPlainRecord(block.arguments) ? block.arguments : {};
+					const id = typeof block.id === "string" ? block.id : "";
+					if (
+						(name === "write" || name === "edit") &&
+						typeof args.path === "string"
+					) {
+						filesWritten.add(args.path.slice(0, 80));
+					}
+					if (name === "bash" && typeof args.command === "string" && id) {
+						cmdByCallId.set(
+							id,
+							args.command.replace(/\s+/g, " ").trim().slice(0, 80),
+						);
+					}
+					if (typeof args.command === "string") {
+						for (const a of extractGenericAnchors(args.command, 4, extra)) {
+							if (a.startsWith("0x") || a.startsWith("http")) {
+								verifiedAddrsUrls.add(a);
+							}
+						}
+					}
+				}
+			} else if (msg.role === "toolResult") {
+				const text = extractText(msg.content);
+				const existing = parseExistingCtxPtr(text);
+				if (existing) {
+					ptrs.add(existing.ptr);
+					for (const a of existing.anchors) {
+						if (a.startsWith("0x") || a.startsWith("http")) {
+							verifiedAddrsUrls.add(a);
+						}
+					}
+				} else {
+					for (const a of extractGenericAnchors(text, 4, extra)) {
+						if (a.startsWith("0x") || a.startsWith("http")) {
+							verifiedAddrsUrls.add(a);
+						}
+					}
+				}
+				if (msg.isError && msg.toolCallId) {
+					const cmd = cmdByCallId.get(msg.toolCallId);
+					if (cmd) failedCmds.add(cmd);
+				}
+			}
+		}
+	}
+
+	const anchor: StateAnchor = {
+		epoch: opts.epoch,
+		files_written: [...filesWritten].slice(-8),
+		verified_addrs_urls: [...verifiedAddrsUrls].slice(-10),
+		failed_cmds: [...failedCmds].slice(-5),
+		compacted_ptrs: [...ptrs].slice(-8),
+	};
+
+	while (JSON.stringify(anchor).length > maxChars) {
+		if (anchor.verified_addrs_urls.length > 2) {
+			anchor.verified_addrs_urls.shift();
+		} else if (anchor.failed_cmds.length > 1) {
+			anchor.failed_cmds.shift();
+		} else if (anchor.files_written.length > 2) {
+			anchor.files_written.shift();
+		} else if (anchor.compacted_ptrs.length > 2) {
+			anchor.compacted_ptrs.shift();
+		} else {
+			break;
+		}
+	}
+
+	return anchor;
+}
+
+export function evaluateNlWrapup(opts: {
+	readonly state: NlWrapupState;
+	readonly message: AssistantMessageLike;
+	readonly nowMs: number;
+	readonly sessionDeadlineSec?: number;
+	readonly sessionStartMs?: number;
+	readonly wrapOffsetSec?: number;
+	readonly maxRecoveries?: number;
+}): NlWrapupDecision {
+	const wrapOffsetSec = opts.wrapOffsetSec ?? NL_WRAPUP_OFFSET_SEC;
+	const maxRecoveries = opts.maxRecoveries ?? NL_MAX_RECOVERIES_PER_INCIDENT;
+
+	if (opts.state.phase === "SOFT_CONCLUDE") {
+		return {
+			state: { ...opts.state, phase: "HARD_STOP" },
+			entries: [],
+			continue: false,
+			triggered: "none",
+		};
+	}
+	if (opts.state.phase === "HARD_STOP") {
+		return {
+			state: opts.state,
+			entries: [],
+			continue: false,
+			triggered: "none",
+		};
+	}
+
+	// Only emit deadline wrap-up cues when hardCaps.sessionDeadlineSec is explicitly set.
+	if (
+		opts.sessionDeadlineSec !== undefined &&
+		Number.isFinite(opts.sessionDeadlineSec) &&
+		opts.sessionDeadlineSec > 0 &&
+		opts.sessionStartMs !== undefined &&
+		Number.isFinite(opts.sessionStartMs)
+	) {
+		const deadlineWindowMs =
+			opts.sessionDeadlineSec > wrapOffsetSec
+				? (opts.sessionDeadlineSec - wrapOffsetSec) * 1000
+				: 0;
+		if (
+			deadlineWindowMs > 0 &&
+			opts.nowMs >= opts.sessionStartMs + deadlineWindowMs
+		) {
+			return {
+				state: { ...opts.state, phase: "SOFT_CONCLUDE" },
+				entries: [
+					{
+						type: "custom_message",
+						customType: "nl-wrapup-deadline",
+						content: NL_DEADLINE_CUE,
+						display: false,
+					},
+				],
+				continue: true,
+				triggered: "deadline",
+			};
+		}
+	}
+
+	if (isTruncatedOrEmptyToolCall(opts.message)) {
+		if (opts.state.incidentRecoveries < maxRecoveries) {
+			return {
+				state: {
+					...opts.state,
+					incidentRecoveries: opts.state.incidentRecoveries + 1,
+				},
+				entries: [
+					{
+						type: "custom_message",
+						customType: "nl-wrapup-budget",
+						content: NL_BUDGET_CUE,
+						display: false,
+					},
+				],
+				continue: true,
+				triggered: "budget",
+			};
+		}
+		return {
+			state: opts.state,
+			entries: [],
+			continue: false,
+			triggered: "none",
+		};
+	}
+
+	return {
+		state: { ...opts.state, incidentRecoveries: 0 },
+		entries: [],
+		continue: false,
+		triggered: "none",
+	};
+}
+
+export function selectEpochActions(opts: {
+	readonly entries: readonly ProjectedEntryLike[];
+	readonly epoch: number;
+	readonly band: DynamicBand;
+	readonly reportedCtxTok?: number;
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly flat?: boolean;
+	readonly extraAnchorPatterns?: readonly RegExp[];
+	readonly skipDiskWrite?: boolean;
+}): EpochSelectionResult {
+	const rhoHat = opts.band.state.rhoHat;
+	const policy = opts.band.policy;
+	const extra = opts.extraAnchorPatterns ?? [];
+
+	const entryTurns: number[] = [];
+	const cmdByCallId = new Map<string, string>();
+	const recentActionTexts: string[] = [];
+	let turnCounter = 0;
+	let reconstructedTok = 0;
+
+	for (const entry of opts.entries) {
+		const primary = entry.messages[0];
+		if (primary?.role === "assistant") {
+			turnCounter += 1;
+			if (Array.isArray(primary.content)) {
+				for (const b of primary.content) {
+					if (b.type === "toolCall" && typeof b.id === "string") {
+						const args = isPlainRecord(b.arguments) ? b.arguments : {};
+						const sig =
+							typeof args.command === "string"
+								? args.command
+								: typeof args.path === "string"
+									? args.path
+									: typeof args.code === "string"
+										? args.code.slice(0, 120)
+										: "";
+						cmdByCallId.set(
+							b.id,
+							sig.replace(/\s+/g, " ").trim().slice(0, 120),
+						);
+					}
+				}
+			}
+		}
+		entryTurns.push(turnCounter);
+		for (const msg of entry.messages) {
+			const est = estimateMsgTokens(msg, rhoHat);
+			reconstructedTok += est.total;
+			if (msg.role === "assistant" && est.actionText.length > 0) {
+				recentActionTexts.push(est.actionText);
+			}
+		}
+	}
+
+	const currentTok = Math.max(reconstructedTok, opts.reportedCtxTok ?? 0);
+	if (currentTok < opts.band.triggerTok) {
+		return {
+			triggered: false,
+			epoch: opts.epoch,
+			currentTok,
+			projectedTok: currentTok,
+			reclaimableTok: 0,
+			reclaimedTok: 0,
+			edits: [],
+			stateAnchorEntry: null,
+			stateAnchor: null,
+			evictedToolIds: [],
+			strippedThinkIds: [],
+			compactedPtrs: [],
+		};
+	}
+
+	const recentWindowText = recentActionTexts.slice(-4).join("\n");
+	const toolCandidates: EvictionCandidate[] = [];
+	const thinkCandidates: Array<{
+		entryId: string;
+		reclaimTok: number;
+		strippedContent: Record<string, unknown>[];
+	}> = [];
+	const existingPtrPaths: string[] = [];
+
+	for (let i = 0; i < opts.entries.length; i += 1) {
+		const entry = opts.entries[i];
+		if (!entry) continue;
+		const primary = entry.messages[0];
+		if (!primary) continue;
+		const turn = entryTurns[i] ?? 0;
+		const age = Math.max(0, turnCounter - turn);
+
+		// Never touch user turns or toolCall action spine.
+		if (primary.role === "user") continue;
+
+		if (
+			opts.band.allowPruneThinking &&
+			primary.role === "assistant" &&
+			age >= policy.keepRecentTurns &&
+			Array.isArray(primary.content)
+		) {
+			const hasThink = primary.content.some((b) => b.type === "thinking");
+			if (hasThink) {
+				const est = estimateMsgTokens(primary, rhoHat);
+				if (est.thinking > 0) {
+					const kept = primary.content
+						.filter((b) => b.type !== "thinking")
+						.map((b) => ({ ...b }));
+					const strippedContent: Record<string, unknown>[] =
+						kept.length > 0
+							? kept
+							: [{ type: "text", text: "[thinking compacted]" }];
+					thinkCandidates.push({
+						entryId: entry.sourceEntry.id,
+						reclaimTok: est.thinking,
+						strippedContent,
+					});
+				}
+			}
+		} else if (primary.role === "toolResult" && age >= policy.minToolAge) {
+			const rawText = extractText(primary.content);
+			const existingPtr = parseExistingCtxPtr(rawText);
+			if (existingPtr) {
+				existingPtrPaths.push(existingPtr.ptr);
+			}
+			const isAlreadyTombstone =
+				existingPtr !== null && !rawText.includes("\n---slice---\n");
+			if (isAlreadyTombstone) continue;
+
+			const estTok = Math.ceil(rawText.length * rhoHat);
+			if (estTok < policy.minToolTok) continue;
+
+			const gzRatio = existingPtr
+				? existingPtr.gz_ratio
+				: computeGzRatio(rawText);
+			const uniqLineRatio = existingPtr
+				? existingPtr.uniq_line_ratio
+				: computeUniqLineRatio(rawText);
+			const effectiveEntropy = existingPtr
+				? existingPtr.entropy
+				: computeEffectiveEntropy(gzRatio, uniqLineRatio);
+			const anchors = existingPtr
+				? existingPtr.anchors
+				: extractGenericAnchors(rawText, 12, extra);
+			let refCountRecent = 0;
+			for (const a of anchors) {
+				if (a.length >= 4 && recentWindowText.includes(a)) {
+					refCountRecent += 1;
+				}
+			}
+			const reclaimTok = Math.max(0, estTok - TOMBSTONE_EST_TOK);
+			if (reclaimTok > 0) {
+				const callId =
+					typeof primary.toolCallId === "string"
+						? primary.toolCallId
+						: entry.sourceEntry.id;
+				toolCandidates.push({
+					entryId: entry.sourceEntry.id,
+					turn,
+					age,
+					tokens: estTok,
+					reclaimTok,
+					rawText,
+					callId,
+					cmdSig: cmdByCallId.get(callId) ?? "",
+					isError: primary.isError === true,
+					existingPtr,
+					gzRatio,
+					uniqLineRatio,
+					effectiveEntropy,
+					refCountRecent,
+				});
+			}
+		}
+	}
+
+	const totalThinkReclaim = thinkCandidates.reduce(
+		(s, c) => s + c.reclaimTok,
+		0,
+	);
+	const totalToolReclaim = toolCandidates.reduce((s, c) => s + c.reclaimTok, 0);
+	const reclaimableTok = totalThinkReclaim + totalToolReclaim;
+
+	if (reclaimableTok < opts.band.minReclaimTok) {
+		return {
+			triggered: false,
+			epoch: opts.epoch,
+			currentTok,
+			projectedTok: currentTok,
+			reclaimableTok,
+			reclaimedTok: 0,
+			edits: [],
+			stateAnchorEntry: null,
+			stateAnchor: null,
+			evictedToolIds: [],
+			strippedThinkIds: [],
+			compactedPtrs: [],
+		};
+	}
+
+	const edits: BoundaryContextEdit[] = [];
+	const strippedThinkIds: string[] = [];
+	const evictedToolIds: string[] = [];
+	const compactedPtrs: string[] = [...existingPtrPaths];
+	let projectedTok = currentTok;
+	let reclaimedTok = 0;
+
+	for (const tc of thinkCandidates) {
+		edits.push({
+			type: "context_edit",
+			targetId: tc.entryId,
+			replacement: { content: tc.strippedContent },
+		});
+		strippedThinkIds.push(tc.entryId);
+		projectedTok -= tc.reclaimTok;
+		reclaimedTok += tc.reclaimTok;
+	}
+
+	const ranked = rankEvictionCandidates(toolCandidates);
+	for (const cand of ranked) {
+		if (projectedTok <= opts.band.targetLowTok) break;
+		let ptr = cand.existingPtr;
+		if (!ptr) {
+			const anchors = extractGenericAnchors(cand.rawText, 12, extra);
+			const built = buildCtxPtrRecord({
+				rawData: cand.rawText,
+				turnIndex: cand.turn,
+				callId: cand.callId,
+				...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+				...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+				estTok: cand.tokens,
+				gzRatio: cand.gzRatio,
+				uniqLineRatio: cand.uniqLineRatio,
+				entropy: cand.effectiveEntropy,
+				exitCode: cand.isError ? 1 : 0,
+				cmdSig: cand.cmdSig,
+				anchors,
+				...(opts.skipDiskWrite !== undefined
+					? { skipDiskWrite: opts.skipDiskWrite }
+					: {}),
+			});
+			ptr = built.record;
+		}
+		edits.push({
+			type: "context_edit",
+			targetId: cand.entryId,
+			replacement: { content: [{ type: "text", text: formatTombstone(ptr) }] },
+		});
+		evictedToolIds.push(cand.entryId);
+		compactedPtrs.push(ptr.ptr);
+		projectedTok -= cand.reclaimTok;
+		reclaimedTok += cand.reclaimTok;
+	}
+
+	const nextEpoch = opts.epoch + 1;
+	const stateAnchor = buildStateAnchor({
+		epoch: nextEpoch,
+		entries: opts.entries,
+		compactedPtrs,
+		rhoHat,
+		extraPatterns: extra,
+	});
+	const stateAnchorEntry: BoundaryCustomMessage = {
+		type: "custom_message",
+		customType: "state-anchor",
+		content: JSON.stringify(stateAnchor),
+		display: false,
+	};
+
+	return {
+		triggered: true,
+		epoch: nextEpoch,
+		currentTok,
+		projectedTok: Math.max(0, projectedTok),
+		reclaimableTok,
+		reclaimedTok,
+		edits,
+		stateAnchorEntry,
+		stateAnchor,
+		evictedToolIds,
+		strippedThinkIds,
+		compactedPtrs: [...new Set(compactedPtrs)],
+	};
+}
+
+export function planTurnBoundary(opts: {
+	readonly entries: readonly ProjectedEntryLike[];
+	readonly message: AssistantMessageLike;
+	readonly epoch: number;
+	readonly currentTok: number;
+	readonly model?: ModelMetadataLike;
+	readonly pressure?: number;
+	readonly forcePruneThinking?: boolean;
+	readonly telemetryState?: TelemetryState;
+	readonly deltaTok?: number;
+	readonly deltaChars?: number;
+	readonly cacheHitRatio?: number;
+	readonly nlState?: NlWrapupState;
+	readonly nowMs?: number;
+	readonly sessionDeadlineSec?: number;
+	readonly sessionStartMs?: number;
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly flat?: boolean;
+	readonly extraAnchorPatterns?: readonly RegExp[];
+	readonly skipDiskWrite?: boolean;
+	readonly willContinue?: boolean;
+}): TurnBoundaryPlan {
+	const baseTelemetry = opts.telemetryState ?? initTelemetryState();
+	const obs = observeTurnTelemetry(
+		baseTelemetry,
+		{
+			currentTok: opts.currentTok,
+			...(opts.deltaTok !== undefined ? { deltaTok: opts.deltaTok } : {}),
+			...(opts.deltaChars !== undefined ? { deltaChars: opts.deltaChars } : {}),
+			...(opts.cacheHitRatio !== undefined
+				? { cacheHitRatio: opts.cacheHitRatio }
+				: {}),
+		},
+		opts.model,
+		opts.pressure ?? 0.5,
+		opts.forcePruneThinking === true,
+	);
+
+	const wrapupDecision = evaluateNlWrapup({
+		state: opts.nlState ?? { phase: "ACTIVE", incidentRecoveries: 0 },
+		message: opts.message,
+		nowMs: opts.nowMs ?? Date.now(),
+		...(opts.sessionDeadlineSec !== undefined
+			? { sessionDeadlineSec: opts.sessionDeadlineSec }
+			: {}),
+		...(opts.sessionStartMs !== undefined
+			? { sessionStartMs: opts.sessionStartMs }
+			: {}),
+	});
+
+	const shouldRunEpoch = opts.willContinue === true || wrapupDecision.continue;
+	const compactionPlan = shouldRunEpoch
+		? selectEpochActions({
+				entries: opts.entries,
+				epoch: opts.epoch,
+				band: obs.band,
+				reportedCtxTok: opts.currentTok,
+				...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+				...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+				...(opts.extraAnchorPatterns
+					? { extraAnchorPatterns: opts.extraAnchorPatterns }
+					: {}),
+				...(opts.skipDiskWrite !== undefined
+					? { skipDiskWrite: opts.skipDiskWrite }
+					: {}),
+			})
+		: {
+				triggered: false,
+				epoch: opts.epoch,
+				currentTok: opts.currentTok,
+				projectedTok: opts.currentTok,
+				reclaimableTok: 0,
+				reclaimedTok: 0,
+				edits: [],
+				stateAnchorEntry: null,
+				stateAnchor: null,
+				evictedToolIds: [],
+				strippedThinkIds: [],
+				compactedPtrs: [],
+			};
+
+	const draftEntries: BoundaryDraftEntry[] = [];
+	if (compactionPlan.triggered) {
+		draftEntries.push(...compactionPlan.edits);
+		if (compactionPlan.stateAnchorEntry) {
+			draftEntries.push(compactionPlan.stateAnchorEntry);
+		}
+	}
+	if (wrapupDecision.entries.length > 0) {
+		draftEntries.push(...wrapupDecision.entries);
+	}
+
+	const nextTelemetryState = compactionPlan.triggered
+		? { ...obs.state, epochCount: obs.state.epochCount + 1 }
+		: obs.state;
+
+	return {
+		telemetryState: nextTelemetryState,
+		band: obs.band,
+		occupancy: obs.occupancy,
+		compactionPlan,
+		wrapupDecision,
+		draftEntries,
+		continue: wrapupDecision.continue,
+	};
+}

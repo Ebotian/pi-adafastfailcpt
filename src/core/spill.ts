@@ -1,0 +1,174 @@
+// L0: Session-scoped path sanitization, crash-atomic spill persistence,
+// and canonical CtxPtr construction.
+// Zero internal module imports.
+
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+let tmpCounter = 0;
+
+export const CTX_PTR_MARKER = '"ctx_ptr":true';
+
+export function getDefaultSpillDir(): string {
+	return path.join(os.tmpdir(), "pi-adafastfailcpt");
+}
+
+export interface CtxPtrRecord {
+	readonly ctx_ptr: true;
+	readonly ptr: string;
+	readonly bytes: number;
+	readonly est_tok: number;
+	readonly gz_ratio: number;
+	readonly uniq_line_ratio: number;
+	readonly entropy: number;
+	readonly exit_code: number;
+	readonly cmd_sig: string;
+	readonly anchors: string[];
+	readonly restore: string;
+}
+
+export interface SpillPaths {
+	readonly fileName: string;
+	readonly hostPath: string | null;
+	readonly displayPtr: string;
+}
+
+export function sanitizeToken(raw: string): string {
+	const cleaned = raw
+		.replace(/\.\.+/g, "_")
+		.replace(/[^A-Za-z0-9_.-]+/g, "_")
+		.replace(/^[_.-]+|[_.-]+$/g, "");
+	return cleaned.length > 0 ? cleaned.slice(0, 64) : "id";
+}
+
+export function resolveSpillPaths(opts: {
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly turnIndex: number;
+	readonly callId: string;
+	readonly ext?: string;
+	readonly flat?: boolean;
+}): SpillPaths {
+	const safeTurn = Math.max(0, Math.trunc(opts.turnIndex));
+	const safeCall = sanitizeToken(opts.callId);
+	const safeExt = sanitizeToken(opts.ext ?? "log");
+	const fileName = `t${safeTurn}_${safeCall}.${safeExt}`;
+
+	const trimmedSession = opts.sessionId?.trim() ?? "";
+	const safeSession =
+		!opts.flat && trimmedSession.length > 0
+			? sanitizeToken(trimmedSession)
+			: null;
+
+	const hostBase = opts.spillDir?.trim() || "";
+	const hostPath = hostBase
+		? safeSession
+			? path.join(hostBase, safeSession, fileName)
+			: path.join(hostBase, fileName)
+		: null;
+
+	const rawDisplayBase = opts.displayDir?.trim().replace(/\/+$/, "") || "";
+	const displayPtr = rawDisplayBase
+		? rawDisplayBase.startsWith("/")
+			? safeSession
+				? path.posix.join(rawDisplayBase, safeSession, fileName)
+				: path.posix.join(rawDisplayBase, fileName)
+			: safeSession
+				? `${rawDisplayBase}/${safeSession}/${fileName}`
+				: `${rawDisplayBase}/${fileName}`
+		: (hostPath ??
+			(safeSession
+				? path.join(getDefaultSpillDir(), safeSession, fileName)
+				: path.join(getDefaultSpillDir(), fileName)));
+
+	return {
+		fileName,
+		hostPath,
+		displayPtr,
+	};
+}
+
+/**
+ * Same-directory temp write + POSIX rename(2) for process-crash atomic path
+ * visibility. Power-loss durability (fsync fd+dir) is explicitly out of scope
+ * for ephemeral session spill files.
+ */
+export function atomicSpillBytes(
+	filePath: string,
+	data: Buffer | string,
+): void {
+	const dir = path.dirname(filePath);
+	mkdirSync(dir, { recursive: true });
+	tmpCounter += 1;
+	const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${tmpCounter}`;
+	writeFileSync(tmp, data);
+	renameSync(tmp, filePath);
+}
+
+export function buildCtxPtrRecord(opts: {
+	readonly rawData: Buffer | string;
+	readonly turnIndex: number;
+	readonly callId: string;
+	readonly spillDir?: string;
+	readonly displayDir?: string;
+	readonly sessionId?: string;
+	readonly flat?: boolean;
+	readonly estTok: number;
+	readonly gzRatio: number;
+	readonly uniqLineRatio: number;
+	readonly entropy: number;
+	readonly exitCode?: number;
+	readonly cmdSig?: string;
+	readonly anchors?: readonly string[];
+	readonly skipDiskWrite?: boolean;
+}): {
+	readonly record: CtxPtrRecord;
+	readonly headerLine: string;
+	readonly writtenHostPath: string | null;
+} {
+	const rawBuf =
+		typeof opts.rawData === "string"
+			? Buffer.from(opts.rawData, "utf8")
+			: opts.rawData;
+	const paths = resolveSpillPaths({
+		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+		...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+		turnIndex: opts.turnIndex,
+		callId: opts.callId,
+	});
+
+	let writtenHostPath: string | null = null;
+	if (!opts.skipDiskWrite && paths.hostPath) {
+		try {
+			atomicSpillBytes(paths.hostPath, rawBuf);
+			writtenHostPath = paths.hostPath;
+		} catch {
+			writtenHostPath = null;
+		}
+	}
+
+	const anchors = opts.anchors ? [...opts.anchors].slice(0, 12) : [];
+	const firstAnchor = anchors[0] ?? "<pat>";
+	const record: CtxPtrRecord = {
+		ctx_ptr: true,
+		ptr: paths.displayPtr,
+		bytes: rawBuf.length,
+		est_tok: Math.max(0, Math.round(opts.estTok)),
+		gz_ratio: Number(opts.gzRatio.toFixed(4)),
+		uniq_line_ratio: Number(opts.uniqLineRatio.toFixed(4)),
+		entropy: Number(opts.entropy.toFixed(4)),
+		exit_code: opts.exitCode ?? 0,
+		cmd_sig: (opts.cmdSig ?? "").replace(/\s+/g, " ").trim().slice(0, 120),
+		anchors,
+		restore: `rg -n ${firstAnchor} ${paths.displayPtr}`,
+	};
+	return {
+		record,
+		headerLine: JSON.stringify(record),
+		writtenHostPath,
+	};
+}

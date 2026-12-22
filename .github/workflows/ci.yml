@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Lint & format check (Biome)
+        run: bunx @biomejs/biome check .
+      - name: Strict 4-layer DAG & portability check
+        run: bun run check:dag
+      - name: Run test suite
+        run: bun test tests/
+      - name: Inspect npm tarball
+        run: npm pack --dry-run
