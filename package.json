@@ -1,6 +1,6 @@
 {
 	"name": "pi-adafastfailcpt",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Adaptive fast-fail (Phi-accrual survival watchdog) and model-aware Context-SNR compaction extensions for Pi",
 	"type": "module",
 	"license": "MIT",
@@ -52,7 +52,7 @@
 		"image": "https://img.shields.io/badge/Pi-adafastfailcpt-2D6A4F"
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-coding-agent": "*"
+		"@earendil-works/pi-coding-agent": ">=1.10.0"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.0",

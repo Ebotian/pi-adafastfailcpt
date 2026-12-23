@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- Separated `src/engines/process.ts` (`L2`) from `src/engines/watchdog.ts` (`L3`) with bounded circular capture buffers (`captureRing` / `tailRing`), monotonic `performance.now()` timing, single-settlement termination state (`term.state`), and isolated `try/catch` UI status notices.
+- Rewrote `scripts/check_dag.ts` using the TypeScript Compiler API with Kosaraju SCC analysis over module, function, and augmented indirect-call graphs across the strict 6-layer DAG (`L0`–`L5`).
+- Added formal verification (`Z3` / exhaustive state exploration) and live real-tool acceptance suite (`qa/run`, `qa/manifest.json`, `qa/fv/*`, `qa/live/*`) and traceable engineering closure ledger (`todo/`).
+
+### Changed
+
+- Hardened `spill.ts` with `0o700`/`0o600` exclusive temp files, non-downgrading `publishExclusive`, session quota reserve/commit/release tracking, append-only ownership manifests under `os.tmpdir()`, `O_NOFOLLOW | O_NONBLOCK` handle validation, and literal-safe `encodeRestore`.
+- Unified UTF-8/entropy/view accounting (`clipScalar`, `measureTextView`, `allocateRuns`) and mixed text+image co-budgeting across `ctx_snr_plugin` and `fail_fast_plugin`.
+- Updated `epoch.ts` & `ctx_snr_plugin` with `session_compact` / `session_tree` hooks, branch token reconstruction, image turn accounting, model-scoped telemetry isolation, provenance-aware thinking protection (retaining unknown/restricted provenance by default), single-pass `toolCall` correlation, strict non-compound URL probing checks, and credential scrubbing.
+- Replaced wall-only active process killing with recent-progress protection (opt into legacy behavior via `legacyWallKillWhileActive`) and strict Pi `codemode` script-header parsing + explicit invalid-config `RangeError` errors.
+- Tightened `peerDependencies["@earendil-works/pi-coding-agent"]` from `"*"` to `">=1.10.0"` and updated CI/publish workflows to verify and publish the exact packed tarball.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

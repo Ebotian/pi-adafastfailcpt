@@ -47,11 +47,11 @@ export interface SurvivalEvaluation {
 }
 
 const FAST_IO_RX =
-	/^\s*(?:ls|cat|rg|fd|fdfind|head|tail|stat|wc|jq|yq|echo|printf|pwd|id|uname|file|strings|readelf|nm|git\s+(?:status|diff|log|rev-parse))\b/;
+	/^\s*(?:ls|cat|rg|fd|fdfind|head|tail|stat|wc|jq|yq|echo|printf|pwd|id|uname|file|strings|readelf|nm|git\s+(?:status|diff|log|rev-parse))(?:\s|$)/;
 const VCS_NET_RX =
 	/\b(?:git\s+(?:fetch|pull|push|clone)|curl|wget|ssh|scp|rsync|sshpass)\b/;
 const BUILD_TEST_RX =
-	/\b(?:cargo|make|cmake|ninja|gcc|g\+\+|clang|go\s+(?:build|test|run)|bun\s+(?:test|build|install)|npm|pnpm|pytest|jest|vitest|verilator|yosys|docker\s+build|pip|uv|apt|apt-get|dpkg)\b/;
+	/(?:^|[\s;|&(])(?:cargo|make|cmake|ninja|gcc|g\+\+|c\+\+|clang(?:\+\+)?|go\s+(?:build|test|run)|bun\s+(?:test|build|install)|npm|pnpm|pytest|jest|vitest|verilator|yosys|docker\s+build|pip|uv|apt|apt-get|dpkg)(?=$|[\s;|&)])/;
 const COMPUTE_SCRIPT_RX =
 	/\b(?:python3?|bash|sh|node|bun|time|timeout|codemode|gym\.py|run_verifiers)\b/;
 
@@ -107,8 +107,9 @@ export function updateFamilyQuantile(
 	const sample = Math.max(floorSec, elapsedSec);
 	const existing = quantiles.get(family);
 	if (existing !== undefined) {
-		// Asymmetric pinball-loss online tail quantile (~p95): grows quickly on
-		// productive long tails and decays slowly on short calls, floored at family prior.
+		// Online asymmetric tail-scale tracker (expectile-like EWMA with floor).
+		// Grows quickly on long runs and decays slowly on short runs. It is NOT
+		// an unbiased quantile / p95 estimator.
 		const next =
 			sample > existing
 				? existing + 0.35 * (sample - existing)
@@ -126,19 +127,77 @@ export function updateFamilyQuantile(
 
 export function classifyCommandFamily(command: string): CommandFamilyProfile {
 	const trimmed = command.trim();
-	if (FAST_IO_RX.test(trimmed)) {
-		return { family: "fast_io", baseQuantileSec: 60 };
+	if (!trimmed) return { family: "default", baseQuantileSec: 260 };
+
+	// Split compound shell commands respecting simple quotes; pick the most
+	// conservative (longest baseQuantileSec) family across all segments.
+	const segments: string[] = [];
+	let cur = "";
+	let quote: "'" | '"' | null = null;
+	let escaped = false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const ch = trimmed[i] ?? "";
+		if (escaped) {
+			cur += ch;
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && quote !== "'") {
+			cur += ch;
+			escaped = true;
+			continue;
+		}
+		if (quote !== null) {
+			cur += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			cur += ch;
+			quote = ch;
+			continue;
+		}
+		const next = trimmed[i + 1] ?? "";
+		if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			i += 1;
+			continue;
+		}
+		if (ch === ";" || ch === "|" || ch === "\n") {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			continue;
+		}
+		cur += ch;
 	}
-	if (VCS_NET_RX.test(trimmed)) {
-		return { family: "vcs_net", baseQuantileSec: 300 };
+	if (cur.trim()) segments.push(cur.trim());
+	if (segments.length === 0) {
+		return { family: "default", baseQuantileSec: 260 };
 	}
-	if (BUILD_TEST_RX.test(trimmed)) {
-		return { family: "build_test", baseQuantileSec: 360 };
+
+	let chosen: CommandFamilyProfile = {
+		family: "fast_io",
+		baseQuantileSec: 60,
+	};
+	for (const seg of segments) {
+		let prof: CommandFamilyProfile;
+		if (BUILD_TEST_RX.test(seg)) {
+			prof = { family: "build_test", baseQuantileSec: 360 };
+		} else if (COMPUTE_SCRIPT_RX.test(seg)) {
+			prof = { family: "compute_script", baseQuantileSec: 320 };
+		} else if (VCS_NET_RX.test(seg)) {
+			prof = { family: "vcs_net", baseQuantileSec: 300 };
+		} else if (FAST_IO_RX.test(seg)) {
+			prof = { family: "fast_io", baseQuantileSec: 60 };
+		} else {
+			prof = { family: "default", baseQuantileSec: 260 };
+		}
+		if (prof.baseQuantileSec > chosen.baseQuantileSec) {
+			chosen = prof;
+		}
 	}
-	if (COMPUTE_SCRIPT_RX.test(trimmed)) {
-		return { family: "compute_script", baseQuantileSec: 320 };
-	}
-	return { family: "default", baseQuantileSec: 260 };
+	return chosen;
 }
 
 export function recordChunkInterval(
@@ -157,7 +216,8 @@ export function recordChunkInterval(
 	}
 
 	const dt = Math.max(1, safeNow - state.lastChunkMs);
-	const intervalsMs = state.intervalsMs;
+	// Copy-on-write so hypothetical predictions never mutate caller ring buffers.
+	const intervalsMs = new Float64Array(state.intervalsMs);
 	let sum = state.sum;
 	let sumSq = state.sumSq;
 	let count = state.count;
@@ -284,11 +344,26 @@ export function evaluateSurvivalState(input: {
 
 	const phiNorm = phiIdle / Math.max(0.1, policy.phiCrit);
 	const liveness = Number(Math.exp(-(phiNorm + wall.hWall)).toFixed(6));
+	const recentWindowMs =
+		policy.recentProgressWindowMs !== undefined &&
+		Number.isFinite(policy.recentProgressWindowMs) &&
+		policy.recentProgressWindowMs >= 0
+			? policy.recentProgressWindowMs
+			: 2_000;
+	const hasRecentProgress =
+		input.stream.chunkCount > 0 && tSilentMs <= recentWindowMs;
 	let phase: LivenessPhase = "ok";
 	let reason: TerminationReason = "none";
 	if (liveness <= 0.2) {
-		phase = "terminate";
-		reason = phiNorm >= wall.hWall ? "silence" : "wall_hazard";
+		if (hasRecentProgress && policy.legacyWallKillWhileActive !== true) {
+			// Default protection: never soft-kill an actively outputting command
+			// solely on wall hazard; explicit hardCaps.maxBashSec still overrides above.
+			phase = "warn";
+			reason = "wall_hazard";
+		} else {
+			phase = "terminate";
+			reason = phiNorm >= wall.hWall ? "silence" : "wall_hazard";
+		}
 	} else if (liveness <= 0.5) {
 		phase = "warn";
 		reason = phiNorm >= wall.hWall ? "silence" : "wall_hazard";

@@ -1,0 +1,2 @@
+{"tier":"live","case":"summary","samples":6,"metrics":{"zero_call_summary_ok":true,"calls_301_lossless":true,"unarchived_flagged":true,"no_fabricated_90000":true,"queue_stage_detected":true}}
+{"qa_ok":true,"tier":"live","case":"summary","ts":"20261223T151156Z","head":"d98ca6f7cb65ce4fb800cd5a550cd7f69853446a","samples":6,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"zero_call_summary_ok":true,"calls_301_lossless":true,"unarchived_flagged":true,"no_fabricated_90000":true,"queue_stage_detected":true}}

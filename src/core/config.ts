@@ -62,6 +62,8 @@ export interface FailFastPolicy {
 	readonly minSigmaMs: number;
 	readonly weibullK: number;
 	readonly hardCaps: HardCaps;
+	readonly recentProgressWindowMs?: number;
+	readonly legacyWallKillWhileActive?: boolean;
 }
 
 export interface RuntimeConfigInput {

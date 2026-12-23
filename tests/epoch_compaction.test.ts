@@ -32,6 +32,7 @@ function makeAssistant(
 		toolCallId?: string;
 		toolName?: string;
 		args?: Record<string, unknown>;
+		provider?: string;
 	},
 ): ProjectedEntryLike {
 	const content: AssistantContentBlockLike[] = [];
@@ -48,7 +49,13 @@ function makeAssistant(
 	}
 	return {
 		sourceEntry: { id, type: "message" },
-		messages: [{ role: "assistant", content }],
+		messages: [
+			{
+				role: "assistant",
+				...(opts.provider ? { provider: opts.provider } : {}),
+				content,
+			},
+		],
 	};
 }
 
@@ -144,6 +151,7 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 						text: `step ${t}`,
 						toolCallId: `tc_${t}`,
 						toolName: t === 1 ? "write" : "bash",
+						provider: "llama.cpp",
 						args:
 							t === 1
 								? { path: "/srv/project/index.ts", content: "export {};" }
@@ -160,6 +168,7 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 					text: "error step",
 					toolCallId: "tc_5",
 					toolName: "bash",
+					provider: "llama.cpp",
 					args: { command: "python3 bad.py" },
 				}),
 			);
@@ -178,6 +187,7 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 						text: `checking 0x10000 at turn ${t}`,
 						toolCallId: `tc_${t}`,
 						toolName: "bash",
+						provider: "llama.cpp",
 						args: { command: `check_${t} 0x10000` },
 					}),
 				);
@@ -202,6 +212,32 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 			});
 			expect(dsPlan.band.allowPruneThinking).toBe(false);
 			expect(dsPlan.compactionPlan.strippedThinkIds).toEqual([]);
+
+			// D03: unknown-provenance thinking is preserved by default even on local models.
+			const unknownProvEntries = [
+				...entries,
+				makeAssistant("a_unk", 0, {
+					thinking: longThink,
+					text: "unknown provenance",
+				}),
+			];
+			const unkPlan = planTurnBoundary({
+				entries: unknownProvEntries,
+				message: { role: "assistant", stopReason: "toolUse", content: [] },
+				epoch: 0,
+				currentTok: 96_000,
+				model: {
+					provider: "llama.cpp",
+					id: "local-131k",
+					contextWindow: 131_072,
+					cost: { input: 0, cacheRead: 0 },
+				},
+				pressure: 0.5,
+				telemetryState: initTelemetryState({ initialRho: 0.472 }),
+				willContinue: true,
+				spillDir: tmpDir,
+			});
+			expect(unkPlan.compactionPlan.strippedThinkIds).not.toContain("a_unk");
 
 			const localPlan = planTurnBoundary({
 				entries,

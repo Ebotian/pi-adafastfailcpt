@@ -103,12 +103,26 @@ export function sliceUtf8HeadTail(
 	return truncateUtf8Prefix(Buffer.from(combined, "utf8"), maxBytes);
 }
 
+export function clipScalar(text: string, maxUnits: number): string {
+	if (!Number.isFinite(maxUnits) || maxUnits <= 0) return "";
+	const limit = Math.trunc(maxUnits);
+	if (text.length <= limit) return text;
+	const prev = text.charCodeAt(limit - 1);
+	if (prev >= 0xd800 && prev <= 0xdbff) {
+		return text.slice(0, limit - 1);
+	}
+	return text.slice(0, limit);
+}
+
 export function foldLowEntropyText(
 	rawText: string,
 	maxBytes: number,
 	separator = "\n...\n",
 	extraErrorRx?: RegExp,
 ): string {
+	const safeExtraRx = extraErrorRx
+		? new RegExp(extraErrorRx.source, extraErrorRx.flags.replace(/[gy]/g, ""))
+		: undefined;
 	const lines = rawText.split(/\r?\n/);
 	const hoistedErrors: string[] = [];
 	const seenErrors = new Set<string>();
@@ -126,10 +140,10 @@ export function foldLowEntropyText(
 	for (const rawLine of lines) {
 		const line = rawLine.trimEnd();
 		const isError =
-			DEFAULT_ERROR_LINE_RX.test(line) || extraErrorRx?.test(line) === true;
+			DEFAULT_ERROR_LINE_RX.test(line) || safeExtraRx?.test(line) === true;
 		if (isError && hoistedErrors.length < 20 && !seenErrors.has(line)) {
 			seenErrors.add(line);
-			hoistedErrors.push(line.slice(0, 240));
+			hoistedErrors.push(clipScalar(line, 240));
 		}
 		if (line === prev) {
 			runCount += 1;

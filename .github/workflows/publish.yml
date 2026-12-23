@@ -24,10 +24,27 @@ jobs:
         run: bun install
       - name: Verify before publish
         run: bun run check
-      - name: Publish to npm
+      - name: Pack and verify exact release tarball
+        id: pack
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          npm pack --pack-destination "$tmp"
+          tarball=$(find "$tmp" -maxdepth 1 -name 'pi-adafastfailcpt-*.tgz' | head -n 1)
+          test -f "$tarball"
+          if grep -Eq '^package/(todo|qa|tests|evidence)/|\.log$' < <(tar -tzf "$tarball"); then
+            echo "ERROR: tarball contains forbidden paths" >&2
+            exit 1
+          fi
+          mkdir -p "$tmp/node_modules/pi-adafastfailcpt"
+          tar -xzf "$tarball" -C "$tmp/node_modules/pi-adafastfailcpt" --strip-components=1
+          node --input-type=module -e 'const r = await import(process.argv[1]); if (typeof r.ctxSnrPlugin !== "function" || typeof r.failFastPlugin !== "function") process.exit(1);' "$tmp/node_modules/pi-adafastfailcpt/dist/index.js"
+          bun -e 'const r = await import(process.argv[1]); if (typeof r.ctxSnrPlugin !== "function" || typeof r.failFastPlugin !== "function") process.exit(1);' "$tmp/node_modules/pi-adafastfailcpt/dist/index.js"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+      - name: Publish verified tarball to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+        run: npm publish "${{ steps.pack.outputs.tarball }}" --provenance --access public
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

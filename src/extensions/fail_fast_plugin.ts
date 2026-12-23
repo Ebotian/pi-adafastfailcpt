@@ -18,12 +18,14 @@ import {
 } from "../core/config.ts";
 import {
 	type BashOperationsLike,
+	type LivenessEvent,
+	wrapBashOperations,
+} from "../engines/process.ts";
+import {
 	detectCodemodeTimeoutText,
 	extractCodemodeTimeoutMs,
 	fitContentAndCodemodeSummary,
 	guardCodemodeCall,
-	type LivenessEvent,
-	wrapBashOperations,
 } from "../engines/watchdog.ts";
 
 export interface PiUiLike {
@@ -171,16 +173,28 @@ export function emitLivenessNotice(
 ): void {
 	if (!ctx?.hasUI || !ctx.ui?.setStatus) return;
 	if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
-	if (event === null || event.phase === "ok") {
-		ctx.ui.setStatus(statusKey, undefined);
-		return;
+	try {
+		if (event === null || event.phase === "ok") {
+			ctx.ui.setStatus(statusKey, undefined);
+			return;
+		}
+		const silentSec = Math.round(event.tSilentMs / 1000);
+		const tag = event.phase === "terminate" ? "FF-KILL" : "FF-WARN";
+		ctx.ui.setStatus(
+			statusKey,
+			`${tag} ${event.family} (${event.reason}, silent=${silentSec}s, L=${event.liveness.toFixed(2)})`,
+		);
+	} catch {
+		// UI failures must never interfere with tool execution or termination.
 	}
-	const silentSec = Math.round(event.tSilentMs / 1000);
-	const tag = event.phase === "terminate" ? "FF-KILL" : "FF-WARN";
-	ctx.ui.setStatus(
-		statusKey,
-		`${tag} ${event.family} (${event.reason}, silent=${silentSec}s, L=${event.liveness.toFixed(2)})`,
-	);
+}
+
+function resolvePrefix(
+	explicitPrefix: string | undefined,
+	settingsPrefix: string | undefined,
+): string | undefined {
+	const value = explicitPrefix ?? settingsPrefix;
+	return value !== undefined && value.length > 0 ? value : undefined;
 }
 
 const MAX_CODEMODE_TIMEOUT_ENTRIES = 256;
@@ -204,8 +218,10 @@ export function handleCodemodeHooks(
 		const ev = event as {
 			toolName?: string;
 			toolCallId?: string;
+			parentToolCallId?: string;
 			input?: Record<string, unknown>;
 		};
+		if (ev.parentToolCallId !== undefined) return undefined;
 		if (ev.toolName !== "codemode" || !ev.input) return undefined;
 		const maxMs = getConfig(ctx?.model).hardCaps.maxCodemodeMs;
 		if (typeof ev.input.code !== "string") {
@@ -237,6 +253,7 @@ export function handleCodemodeHooks(
 		const ev = event as {
 			toolName?: string;
 			toolCallId?: string;
+			parentToolCallId?: string;
 			input?: Record<string, unknown>;
 			isError?: boolean;
 			details?: unknown;
@@ -247,6 +264,7 @@ export function handleCodemodeHooks(
 			}[];
 			structuredContent?: Record<string, unknown>;
 		};
+		if (ev.parentToolCallId !== undefined) return undefined;
 		const recordedMs = ev.toolCallId
 			? codemodeTimeoutByCallId.get(ev.toolCallId)
 			: undefined;
@@ -282,9 +300,11 @@ export function handleCodemodeHooks(
 			isPlainObject(ev.details) && typeof ev.details.fullOutputPath === "string"
 				? ev.details.fullOutputPath
 				: undefined;
+		const meta = getContextMeta?.();
 		const detection = detectCodemodeTimeoutText(combined, {
 			...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 			...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
+			...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
 			...(fullOutputPath ? { fullOutputPath } : {}),
 		});
 		if (!detection.timedOut) return undefined;
@@ -300,7 +320,6 @@ export function handleCodemodeHooks(
 				: fromInputRaw;
 		const effectiveTimeoutMs =
 			recordedMs ?? fromInput ?? detection.timeoutMs ?? maxMs;
-		const meta = getContextMeta?.();
 
 		const usage = ctx?.getContextUsage?.();
 		const usageTok = usage?.tokens;
@@ -333,15 +352,24 @@ export function handleCodemodeHooks(
 			...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 			...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
 			...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+			...(cfg.flat ? { flat: true } : {}),
 			...(meta?.turnIndex !== undefined ? { turnIndex: meta.turnIndex } : {}),
 			...(ev.toolCallId ? { callId: ev.toolCallId } : {}),
 			...(inputCode ? { cmdSig: inputCode.slice(0, 120) } : {}),
 			...(detection.fromSpill ? { includeTimeoutNote: true } : {}),
+			...(detection.observedWallMs !== undefined
+				? { observedWallMs: detection.observedWallMs }
+				: {}),
+			...(detection.timeoutStage
+				? { timeoutStage: detection.timeoutStage }
+				: {}),
 		});
 		if (!fitted) return undefined;
 
 		const nextStructured =
-			ev.structuredContent && typeof ev.structuredContent.output === "string"
+			ev.structuredContent &&
+			typeof ev.structuredContent.output === "string" &&
+			ev.structuredContent.output === combined
 				? {
 						...ev.structuredContent,
 						output: `${fitted.bodyText}\n${fitted.summary}`,
@@ -389,6 +417,7 @@ export async function failFastPlugin(
 	let activeCtx: PiFailFastContextLike | undefined;
 	let activeModel: ModelMetadataLike | undefined = opts.model;
 	let activeSessionId = `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
+	let hasHostSessionId = false;
 
 	const readConfig = (modelOverride?: ModelMetadataLike): RuntimeConfig => {
 		const strictness = parseStrictnessFlag(
@@ -400,9 +429,31 @@ export async function failFastPlugin(
 			opts.pressure ?? 0.5,
 		);
 		const flagBashSec = parsePositiveNumberFlag(pi.getFlag("ff-max-bash-sec"));
-		const flagCodemodeMs = parsePositiveNumberFlag(
-			pi.getFlag("ff-max-codemode-ms"),
-		);
+		const rawCodemodeFlag = pi.getFlag("ff-max-codemode-ms");
+		let flagCodemodeMs: number | undefined;
+		if (typeof rawCodemodeFlag === "string" && rawCodemodeFlag.trim() !== "") {
+			const parsedCap = Number(rawCodemodeFlag.trim());
+			if (
+				!Number.isSafeInteger(parsedCap) ||
+				parsedCap < 1 ||
+				parsedCap > 2_147_483_647
+			) {
+				throw new RangeError(
+					`ff-max-codemode-ms must be an integer in [1, 2147483647], got '${rawCodemodeFlag}'`,
+				);
+			}
+			flagCodemodeMs = parsedCap;
+		}
+		if (
+			opts.hardCaps?.maxCodemodeMs !== undefined &&
+			(!Number.isSafeInteger(opts.hardCaps.maxCodemodeMs) ||
+				opts.hardCaps.maxCodemodeMs < 1 ||
+				opts.hardCaps.maxCodemodeMs > 2_147_483_647)
+		) {
+			throw new RangeError(
+				`hardCaps.maxCodemodeMs must be an integer in [1, 2147483647], got '${opts.hardCaps.maxCodemodeMs}'`,
+			);
+		}
 		const flagSpill = pi.getFlag("ctx-spill-dir");
 		const spillDir =
 			(typeof flagSpill === "string" && flagSpill.trim()) ||
@@ -430,6 +481,7 @@ export async function failFastPlugin(
 		const raw = ctx?.sessionManager?.getSessionId?.();
 		if (typeof raw === "string" && raw.trim().length > 0) {
 			activeSessionId = raw.trim();
+			hasHostSessionId = true;
 		}
 	};
 
@@ -459,12 +511,35 @@ export async function failFastPlugin(
 	};
 
 	const codemodeTimeoutByCallId = new Map<string, number>();
+	const quantilesBySession = new Map<string, Map<string, number>>();
+	const sharedFamilyQuantiles = new Map<string, number>();
+	let lastQuantileSessionId = activeSessionId;
+	const activeLivenessByCmd = new Map<string, LivenessEvent>();
 
 	pi.on("session_start", (_event, ctx) => {
 		currentTurnIndex = 0;
 		activeCtx = ctx;
 		activeModel = ctx?.model ?? opts.model;
 		updateSessionId(ctx);
+		if (activeSessionId !== lastQuantileSessionId) {
+			quantilesBySession.delete(lastQuantileSessionId);
+			quantilesBySession.set(
+				lastQuantileSessionId,
+				new Map(sharedFamilyQuantiles),
+			);
+			while (quantilesBySession.size > 32) {
+				const oldest = quantilesBySession.keys().next().value;
+				if (oldest === undefined) break;
+				quantilesBySession.delete(oldest);
+			}
+			sharedFamilyQuantiles.clear();
+			const restored = quantilesBySession.get(activeSessionId);
+			if (restored) {
+				for (const [k, v] of restored) sharedFamilyQuantiles.set(k, v);
+			}
+			lastQuantileSessionId = activeSessionId;
+		}
+		activeLivenessByCmd.clear();
 		codemodeTimeoutByCallId.clear();
 		emitLivenessNotice(ctx, STATUS_KEY, null);
 		const cfg = readConfig(activeModel);
@@ -490,7 +565,7 @@ export async function failFastPlugin(
 	});
 
 	handleCodemodeHooks(pi, readConfig, codemodeTimeoutByCallId, () => ({
-		sessionId: activeSessionId,
+		...(hasHostSessionId ? { sessionId: activeSessionId } : {}),
 		turnIndex: currentTurnIndex,
 	}));
 
@@ -522,30 +597,43 @@ export async function failFastPlugin(
 					hardCaps: cfg.hardCaps,
 					...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 					...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
+					flat: cfg.flat,
 					sessionId: activeSessionId,
 				};
 			},
 			getSessionId: () => activeSessionId,
 			getTurnIndex: () => currentTurnIndex,
+			familyQuantiles: sharedFamilyQuantiles,
 			...(opts.tickIntervalMs !== undefined
 				? { tickIntervalMs: opts.tickIntervalMs }
 				: {}),
-			onLiveness: (event) => emitLivenessNotice(activeCtx, STATUS_KEY, event),
+			onLiveness: (event) => {
+				if (event && event.phase !== "ok") {
+					activeLivenessByCmd.set(event.command, event);
+					emitLivenessNotice(activeCtx, STATUS_KEY, event);
+					return;
+				}
+				if (activeLivenessByCmd.size > 0) {
+					const lastKey = [...activeLivenessByCmd.keys()].at(-1);
+					if (lastKey !== undefined) activeLivenessByCmd.delete(lastKey);
+				}
+				const nextActive = [...activeLivenessByCmd.values()].at(-1) ?? null;
+				emitLivenessNotice(activeCtx, STATUS_KEY, nextActive);
+			},
 		});
 		const initialShell = readShellSettings();
 		const bashDef = piExports.createBashToolDefinition(
 			opts.cwd ?? process.cwd(),
 			{
 				operations: wrappedOps,
-				...(initialShell.shellCommandPrefix
-					? { commandPrefix: initialShell.shellCommandPrefix }
-					: {}),
 				...(initialShell.shellPath
 					? { shellPath: initialShell.shellPath }
 					: {}),
 				spawnHook: (spawnCtx) => {
-					if (initialShell.shellCommandPrefix) return spawnCtx;
-					const livePrefix = readShellSettings().shellCommandPrefix;
+					const livePrefix = resolvePrefix(
+						opts.commandPrefix,
+						readShellSettings().shellCommandPrefix,
+					);
 					return livePrefix
 						? { ...spawnCtx, command: `${livePrefix}\n${spawnCtx.command}` }
 						: spawnCtx;
@@ -559,6 +647,10 @@ export async function failFastPlugin(
 			return { operations: wrappedOps };
 		});
 		bashWrapped = true;
+	} else {
+		pi.appendEntry?.("pi-adafastfailcpt:ff-degraded", {
+			reason: "pi_coding_agent_unavailable",
+		});
 	}
 
 	return {

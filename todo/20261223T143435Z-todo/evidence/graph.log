@@ -1,0 +1,1101 @@
+{
+  "imports": {
+    "nodes": 11,
+    "edges": 25,
+    "cycles": []
+  },
+  "calls": {
+    "nodes": 158,
+    "edges": 231,
+    "cycles": []
+  },
+  "external": [
+    "node:zlib",
+    "node:crypto",
+    "node:fs",
+    "node:os",
+    "node:path",
+    "import(modName)"
+  ],
+  "indirect": [
+    "src/engines/watchdog.ts::stepWatchdogTick -> ctx.onPhaseChange",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec -> opts.getConfig",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec -> opts.getSessionId",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec -> nowFn",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.wrappedOnData -> nowFn",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.wrappedOnData -> opts.onLiveness",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.wrappedOnData -> execOptions.onData",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.evaluateAndAct -> nowFn",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.evaluateAndAct.stepWatchdogTick.onPhaseChange -> opts.onLiveness",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.emitReceipt -> nowFn",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.emitReceipt -> opts.getTurnIndex",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec.emitReceipt -> execOptions.onData",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec -> baseOps.exec",
+    "src/engines/watchdog.ts::wrapBashOperations.return.exec -> opts.onLiveness",
+    "src/extensions/ctx_snr_plugin.ts::resolveSessionId -> ctx?.sessionManager?.getSessionId",
+    "src/extensions/ctx_snr_plugin.ts::registerCtxFlags -> pi.registerFlag",
+    "src/extensions/ctx_snr_plugin.ts::handleToolResult -> ctx?.getContextUsage",
+    "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin.buildConfig -> pi.getFlag",
+    "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin.persistState -> pi.appendEntry",
+    "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin -> pi.on",
+    "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin -> ctx?.getContextUsage",
+    "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin -> ctx?.sessionManager?.getBranch",
+    "src/extensions/fail_fast_plugin.ts::registerFailFastFlags -> pi.registerFlag",
+    "src/extensions/fail_fast_plugin.ts::emitLivenessNotice -> ctx.ui.setStatus",
+    "src/extensions/fail_fast_plugin.ts::handleCodemodeHooks -> pi.on",
+    "src/extensions/fail_fast_plugin.ts::handleCodemodeHooks -> getConfig",
+    "src/extensions/fail_fast_plugin.ts::handleCodemodeHooks -> getContextMeta",
+    "src/extensions/fail_fast_plugin.ts::handleCodemodeHooks -> ctx?.getContextUsage",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin.readConfig -> pi.getFlag",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin.updateSessionId -> ctx?.sessionManager?.getSessionId",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin.readShellSettings -> pi.getSettings",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin -> pi.on",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin -> pi.appendEntry",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin.getBaseOps -> piExports.createLocalBashOperations",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin.exec -> getBaseOps().exec",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin -> piExports.createBashToolDefinition",
+    "src/extensions/fail_fast_plugin.ts::failFastPlugin -> pi.registerTool"
+  ],
+  "modules": [
+    {
+      "path": "src/index.ts",
+      "deps": [
+        "src/core/config.ts",
+        "src/core/entropy.ts",
+        "src/core/spill.ts",
+        "src/engines/admission.ts",
+        "src/engines/epoch.ts",
+        "src/engines/watchdog.ts",
+        "src/estimators/hazard.ts",
+        "src/estimators/telemetry.ts",
+        "src/extensions/ctx_snr_plugin.ts",
+        "src/extensions/fail_fast_plugin.ts"
+      ],
+      "fns": []
+    },
+    {
+      "path": "src/core/config.ts",
+      "deps": [],
+      "fns": [
+        {
+          "name": "clampUnit",
+          "deps": []
+        },
+        {
+          "name": "sigmoid",
+          "deps": []
+        },
+        {
+          "name": "sanitizePositiveFinite",
+          "deps": []
+        },
+        {
+          "name": "sanitizeHardCaps",
+          "deps": [
+            "src/core/config.ts::sanitizePositiveFinite"
+          ]
+        },
+        {
+          "name": "deriveCtxPolicy",
+          "deps": [
+            "src/core/config.ts::clampUnit",
+            "src/core/config.ts::sigmoid"
+          ]
+        },
+        {
+          "name": "deriveFailFastPolicy",
+          "deps": [
+            "src/core/config.ts::clampUnit",
+            "src/core/config.ts::sanitizeHardCaps"
+          ]
+        },
+        {
+          "name": "resolveRuntimeConfig",
+          "deps": [
+            "src/core/config.ts::clampUnit",
+            "src/core/config.ts::deriveCtxPolicy",
+            "src/core/config.ts::deriveFailFastPolicy",
+            "src/core/config.ts::sanitizeHardCaps",
+            "src/core/config.ts::sanitizePositiveFinite"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/core/entropy.ts",
+      "deps": [],
+      "fns": [
+        {
+          "name": "computeGzRatio",
+          "deps": []
+        },
+        {
+          "name": "computeUniqLineRatio",
+          "deps": []
+        },
+        {
+          "name": "computeEffectiveEntropy",
+          "deps": []
+        },
+        {
+          "name": "truncateUtf8Prefix",
+          "deps": []
+        },
+        {
+          "name": "truncateUtf8Suffix",
+          "deps": []
+        },
+        {
+          "name": "sliceUtf8HeadTail",
+          "deps": [
+            "src/core/entropy.ts::truncateUtf8Prefix",
+            "src/core/entropy.ts::truncateUtf8Suffix"
+          ]
+        },
+        {
+          "name": "foldLowEntropyText",
+          "deps": [
+            "src/core/entropy.ts::foldLowEntropyText.flushRun",
+            "src/core/entropy.ts::sliceUtf8HeadTail"
+          ]
+        },
+        {
+          "name": "foldLowEntropyText.flushRun",
+          "deps": []
+        },
+        {
+          "name": "extractGenericAnchors",
+          "deps": [
+            "src/core/entropy.ts::extractGenericAnchors.scanPattern"
+          ]
+        },
+        {
+          "name": "extractGenericAnchors.add",
+          "deps": []
+        },
+        {
+          "name": "extractGenericAnchors.scanPattern",
+          "deps": [
+            "src/core/entropy.ts::extractGenericAnchors.add"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/core/spill.ts",
+      "deps": [],
+      "fns": [
+        {
+          "name": "getDefaultSpillDir",
+          "deps": []
+        },
+        {
+          "name": "sanitizeToken",
+          "deps": []
+        },
+        {
+          "name": "resolveSpillPaths",
+          "deps": [
+            "src/core/spill.ts::getDefaultSpillDir",
+            "src/core/spill.ts::sanitizeToken"
+          ]
+        },
+        {
+          "name": "atomicSpillBytes",
+          "deps": []
+        },
+        {
+          "name": "makeSpillUniqueSuffix",
+          "deps": []
+        },
+        {
+          "name": "buildCtxPtrRecord",
+          "deps": [
+            "src/core/spill.ts::atomicSpillBytes",
+            "src/core/spill.ts::makeSpillUniqueSuffix",
+            "src/core/spill.ts::resolveSpillPaths"
+          ]
+        },
+        {
+          "name": "removeSpillFile",
+          "deps": []
+        },
+        {
+          "name": "fitCtxPtrHeader",
+          "deps": [
+            "src/core/spill.ts::fitCtxPtrHeader.buildRestore"
+          ]
+        },
+        {
+          "name": "fitCtxPtrHeader.buildRestore",
+          "deps": []
+        },
+        {
+          "name": "resolveReadableSpillPath",
+          "deps": []
+        },
+        {
+          "name": "verifyExistingSpillReadable",
+          "deps": [
+            "src/core/spill.ts::resolveReadableSpillPath"
+          ]
+        },
+        {
+          "name": "readSpillTextIfReadable",
+          "deps": [
+            "src/core/spill.ts::resolveReadableSpillPath"
+          ]
+        },
+        {
+          "name": "readTailTextIfReadable",
+          "deps": []
+        }
+      ]
+    },
+    {
+      "path": "src/engines/admission.ts",
+      "deps": [
+        "src/core/config.ts",
+        "src/core/entropy.ts",
+        "src/core/spill.ts"
+      ],
+      "fns": [
+        {
+          "name": "normalizeDirPrefix",
+          "deps": []
+        },
+        {
+          "name": "stripQuotes",
+          "deps": []
+        },
+        {
+          "name": "extractSpillDerefInfo",
+          "deps": [
+            "src/engines/admission.ts::extractSpillDerefInfo.isPureOutputRedirect",
+            "src/engines/admission.ts::extractSpillDerefInfo.matchesCandidate",
+            "src/engines/admission.ts::normalizeDirPrefix",
+            "src/engines/admission.ts::stripQuotes"
+          ]
+        },
+        {
+          "name": "extractSpillDerefInfo.matchesCandidate",
+          "deps": [
+            "src/engines/admission.ts::stripQuotes"
+          ]
+        },
+        {
+          "name": "extractSpillDerefInfo.isPureOutputRedirect",
+          "deps": []
+        },
+        {
+          "name": "isSpillDerefCommand",
+          "deps": [
+            "src/engines/admission.ts::extractSpillDerefInfo"
+          ]
+        },
+        {
+          "name": "sliceDerefView",
+          "deps": [
+            "src/engines/admission.ts::buildInlineDigest"
+          ]
+        },
+        {
+          "name": "shouldBypassNested",
+          "deps": []
+        },
+        {
+          "name": "computeAdmitBudget",
+          "deps": [
+            "src/core/config.ts::clampUnit",
+            "src/core/config.ts::sigmoid"
+          ]
+        },
+        {
+          "name": "buildInlineDigest",
+          "deps": [
+            "src/core/entropy.ts::foldLowEntropyText",
+            "src/core/entropy.ts::sliceUtf8HeadTail"
+          ]
+        },
+        {
+          "name": "collectOutputAnchors",
+          "deps": [
+            "src/core/entropy.ts::extractGenericAnchors"
+          ]
+        },
+        {
+          "name": "assembleSpillView",
+          "deps": [
+            "src/core/entropy.ts::sliceUtf8HeadTail",
+            "src/engines/admission.ts::buildInlineDigest"
+          ]
+        },
+        {
+          "name": "admitToolOutput",
+          "deps": [
+            "src/core/entropy.ts::computeEffectiveEntropy",
+            "src/core/entropy.ts::computeGzRatio",
+            "src/core/entropy.ts::computeUniqLineRatio",
+            "src/core/spill.ts::buildCtxPtrRecord",
+            "src/core/spill.ts::fitCtxPtrHeader",
+            "src/core/spill.ts::removeSpillFile",
+            "src/engines/admission.ts::assembleSpillView",
+            "src/engines/admission.ts::collectOutputAnchors",
+            "src/engines/admission.ts::computeAdmitBudget",
+            "src/engines/admission.ts::extractSpillDerefInfo",
+            "src/engines/admission.ts::shouldBypassNested",
+            "src/engines/admission.ts::sliceDerefView"
+          ]
+        },
+        {
+          "name": "isImageAdjacentShortCaption",
+          "deps": []
+        },
+        {
+          "name": "admitMixedToolBlocks",
+          "deps": [
+            "src/core/entropy.ts::computeEffectiveEntropy",
+            "src/core/entropy.ts::computeGzRatio",
+            "src/core/entropy.ts::computeUniqLineRatio",
+            "src/core/spill.ts::buildCtxPtrRecord",
+            "src/core/spill.ts::fitCtxPtrHeader",
+            "src/core/spill.ts::resolveSpillPaths",
+            "src/engines/admission.ts::admitMixedToolBlocks.cleanupAndFail",
+            "src/engines/admission.ts::admitMixedToolBlocks.demoteLargestKeptRun",
+            "src/engines/admission.ts::admitMixedToolBlocks.minReserveForSpilled",
+            "src/engines/admission.ts::admitMixedToolBlocks.resetAttempt",
+            "src/engines/admission.ts::assembleSpillView",
+            "src/engines/admission.ts::collectOutputAnchors",
+            "src/engines/admission.ts::computeAdmitBudget",
+            "src/engines/admission.ts::extractSpillDerefInfo",
+            "src/engines/admission.ts::isImageAdjacentShortCaption",
+            "src/engines/admission.ts::shouldBypassNested",
+            "src/engines/admission.ts::sliceDerefView"
+          ]
+        },
+        {
+          "name": "admitMixedToolBlocks.minReserveForSpilled",
+          "deps": []
+        },
+        {
+          "name": "admitMixedToolBlocks.resetAttempt",
+          "deps": [
+            "src/core/spill.ts::removeSpillFile"
+          ]
+        },
+        {
+          "name": "admitMixedToolBlocks.cleanupAndFail",
+          "deps": [
+            "src/engines/admission.ts::admitMixedToolBlocks.resetAttempt"
+          ]
+        },
+        {
+          "name": "admitMixedToolBlocks.demoteLargestKeptRun",
+          "deps": []
+        }
+      ]
+    },
+    {
+      "path": "src/engines/epoch.ts",
+      "deps": [
+        "src/core/entropy.ts",
+        "src/core/spill.ts",
+        "src/estimators/telemetry.ts"
+      ],
+      "fns": [
+        {
+          "name": "isPlainRecord",
+          "deps": []
+        },
+        {
+          "name": "extractText",
+          "deps": []
+        },
+        {
+          "name": "parseExistingCtxPtr",
+          "deps": [
+            "src/core/entropy.ts::computeEffectiveEntropy",
+            "src/engines/epoch.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "formatTombstone",
+          "deps": []
+        },
+        {
+          "name": "estimateMsgTokens",
+          "deps": [
+            "src/engines/epoch.ts::estimateMsgTokens.est"
+          ]
+        },
+        {
+          "name": "estimateMsgTokens.est",
+          "deps": []
+        },
+        {
+          "name": "estimateMessageTokens",
+          "deps": [
+            "src/engines/epoch.ts::estimateMsgTokens"
+          ]
+        },
+        {
+          "name": "isTruncatedOrEmptyToolCall",
+          "deps": [
+            "src/engines/epoch.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "scoreRetentionUtility",
+          "deps": []
+        },
+        {
+          "name": "rankEvictionCandidates",
+          "deps": [
+            "src/engines/epoch.ts::scoreRetentionUtility"
+          ]
+        },
+        {
+          "name": "normalizeUrlForMatch",
+          "deps": []
+        },
+        {
+          "name": "parseShellSegments",
+          "deps": []
+        },
+        {
+          "name": "isNetworkVerificationCall",
+          "deps": [
+            "src/engines/epoch.ts::normalizeUrlForMatch",
+            "src/engines/epoch.ts::parseShellSegments"
+          ]
+        },
+        {
+          "name": "isExecInspectionCall",
+          "deps": [
+            "src/engines/epoch.ts::parseShellSegments"
+          ]
+        },
+        {
+          "name": "estimateBlocksTokens",
+          "deps": []
+        },
+        {
+          "name": "touchRecency",
+          "deps": []
+        },
+        {
+          "name": "isMalformedUrlFragment",
+          "deps": []
+        },
+        {
+          "name": "isBoilerplateOrMalformedUrl",
+          "deps": [
+            "src/engines/epoch.ts::isMalformedUrlFragment"
+          ]
+        },
+        {
+          "name": "extractConfirmedWrites",
+          "deps": [
+            "src/engines/epoch.ts::isPlainRecord",
+            "src/engines/epoch.ts::touchRecency"
+          ]
+        },
+        {
+          "name": "pruneAnchorToCharLimit",
+          "deps": []
+        },
+        {
+          "name": "buildStateAnchor",
+          "deps": [
+            "src/core/entropy.ts::extractGenericAnchors",
+            "src/core/spill.ts::verifyExistingSpillReadable",
+            "src/engines/epoch.ts::extractConfirmedWrites",
+            "src/engines/epoch.ts::extractText",
+            "src/engines/epoch.ts::isBoilerplateOrMalformedUrl",
+            "src/engines/epoch.ts::isExecInspectionCall",
+            "src/engines/epoch.ts::isMalformedUrlFragment",
+            "src/engines/epoch.ts::isNetworkVerificationCall",
+            "src/engines/epoch.ts::isPlainRecord",
+            "src/engines/epoch.ts::parseExistingCtxPtr",
+            "src/engines/epoch.ts::pruneAnchorToCharLimit"
+          ]
+        },
+        {
+          "name": "evaluateNlWrapup",
+          "deps": [
+            "src/engines/epoch.ts::isTruncatedOrEmptyToolCall"
+          ]
+        },
+        {
+          "name": "selectEpochActions",
+          "deps": [
+            "src/core/entropy.ts::computeEffectiveEntropy",
+            "src/core/entropy.ts::computeGzRatio",
+            "src/core/entropy.ts::computeUniqLineRatio",
+            "src/core/entropy.ts::extractGenericAnchors",
+            "src/core/spill.ts::buildCtxPtrRecord",
+            "src/core/spill.ts::removeSpillFile",
+            "src/core/spill.ts::verifyExistingSpillReadable",
+            "src/engines/epoch.ts::buildStateAnchor",
+            "src/engines/epoch.ts::estimateBlocksTokens",
+            "src/engines/epoch.ts::estimateMsgTokens",
+            "src/engines/epoch.ts::extractText",
+            "src/engines/epoch.ts::formatTombstone",
+            "src/engines/epoch.ts::isPlainRecord",
+            "src/engines/epoch.ts::parseExistingCtxPtr",
+            "src/engines/epoch.ts::rankEvictionCandidates"
+          ]
+        },
+        {
+          "name": "planTurnBoundary",
+          "deps": [
+            "src/engines/epoch.ts::evaluateNlWrapup",
+            "src/engines/epoch.ts::selectEpochActions",
+            "src/estimators/telemetry.ts::initTelemetryState",
+            "src/estimators/telemetry.ts::observeTurnTelemetry"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/engines/watchdog.ts",
+      "deps": [
+        "src/core/spill.ts",
+        "src/estimators/hazard.ts"
+      ],
+      "fns": [
+        {
+          "name": "isPlainRecord",
+          "deps": []
+        },
+        {
+          "name": "createRollingTailBuffer",
+          "deps": []
+        },
+        {
+          "name": "createRollingTailBuffer.return.push",
+          "deps": []
+        },
+        {
+          "name": "createRollingTailBuffer.return.toBuffer",
+          "deps": []
+        },
+        {
+          "name": "createRollingTailBuffer.return.capturedBytes",
+          "deps": []
+        },
+        {
+          "name": "createRollingTailBuffer.return.totalBytes",
+          "deps": []
+        },
+        {
+          "name": "sliceUtf8Tail",
+          "deps": []
+        },
+        {
+          "name": "extractCodemodeTimeoutMs",
+          "deps": [
+            "src/engines/watchdog.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "patchCodemodeOptions",
+          "deps": [
+            "src/engines/watchdog.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "formatTimeoutReceipt",
+          "deps": [
+            "src/core/spill.ts::atomicSpillBytes",
+            "src/core/spill.ts::getDefaultSpillDir",
+            "src/core/spill.ts::resolveSpillPaths",
+            "src/engines/watchdog.ts::sliceUtf8Tail"
+          ]
+        },
+        {
+          "name": "truncateUtf8PrefixLocal",
+          "deps": []
+        },
+        {
+          "name": "truncateUtf8SuffixLocal",
+          "deps": []
+        },
+        {
+          "name": "sliceUtf8HeadTailLocal",
+          "deps": [
+            "src/engines/watchdog.ts::truncateUtf8PrefixLocal",
+            "src/engines/watchdog.ts::truncateUtf8SuffixLocal"
+          ]
+        },
+        {
+          "name": "detectCodemodeTimeoutText",
+          "deps": [
+            "src/core/spill.ts::readSpillTextIfReadable",
+            "src/core/spill.ts::readTailTextIfReadable",
+            "src/engines/watchdog.ts::detectCodemodeTimeoutText.classifyAuthoritativeError",
+            "src/engines/watchdog.ts::detectCodemodeTimeoutText.matchStandaloneTimeoutLine",
+            "src/engines/watchdog.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "detectCodemodeTimeoutText.extractMs",
+          "deps": []
+        },
+        {
+          "name": "detectCodemodeTimeoutText.classifyAuthoritativeError",
+          "deps": [
+            "src/engines/watchdog.ts::detectCodemodeTimeoutText.extractMs"
+          ]
+        },
+        {
+          "name": "detectCodemodeTimeoutText.matchStandaloneTimeoutLine",
+          "deps": [
+            "src/engines/watchdog.ts::detectCodemodeTimeoutText.extractMs"
+          ]
+        },
+        {
+          "name": "buildCompactCallList",
+          "deps": [
+            "src/engines/watchdog.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "measureInlineCodemodeSummary",
+          "deps": [
+            "src/engines/watchdog.ts::buildCompactCallList"
+          ]
+        },
+        {
+          "name": "formatCodemodeSummaryInternal",
+          "deps": [
+            "src/core/spill.ts::atomicSpillBytes",
+            "src/core/spill.ts::getDefaultSpillDir",
+            "src/core/spill.ts::removeSpillFile",
+            "src/core/spill.ts::resolveSpillPaths",
+            "src/engines/watchdog.ts::buildCompactCallList",
+            "src/engines/watchdog.ts::formatCodemodeSummaryInternal.buildBounded",
+            "src/engines/watchdog.ts::isPlainRecord"
+          ]
+        },
+        {
+          "name": "formatCodemodeSummaryInternal.buildBounded",
+          "deps": []
+        },
+        {
+          "name": "formatCodemodeSummary",
+          "deps": [
+            "src/engines/watchdog.ts::formatCodemodeSummaryInternal"
+          ]
+        },
+        {
+          "name": "replaceTextBlocksPreservingOrder",
+          "deps": []
+        },
+        {
+          "name": "fitContentAndCodemodeSummary",
+          "deps": [
+            "src/core/spill.ts::buildCtxPtrRecord",
+            "src/core/spill.ts::fitCtxPtrHeader",
+            "src/core/spill.ts::getDefaultSpillDir",
+            "src/core/spill.ts::removeSpillFile",
+            "src/engines/watchdog.ts::formatCodemodeSummary",
+            "src/engines/watchdog.ts::formatCodemodeSummaryInternal",
+            "src/engines/watchdog.ts::isPlainRecord",
+            "src/engines/watchdog.ts::measureInlineCodemodeSummary",
+            "src/engines/watchdog.ts::replaceTextBlocksPreservingOrder",
+            "src/engines/watchdog.ts::sliceUtf8HeadTailLocal"
+          ]
+        },
+        {
+          "name": "stepWatchdogTick",
+          "deps": [
+            "src/estimators/hazard.ts::evaluateSurvivalState"
+          ]
+        },
+        {
+          "name": "wrapBashOperations",
+          "deps": []
+        },
+        {
+          "name": "wrapBashOperations.return.exec",
+          "deps": [
+            "src/engines/watchdog.ts::createRollingTailBuffer",
+            "src/engines/watchdog.ts::wrapBashOperations.return.exec.emitReceipt",
+            "src/estimators/hazard.ts::classifyCommandFamily",
+            "src/estimators/hazard.ts::createHazardStreamState",
+            "src/estimators/hazard.ts::updateFamilyQuantile"
+          ]
+        },
+        {
+          "name": "wrapBashOperations.return.exec.onCallerAbort",
+          "deps": []
+        },
+        {
+          "name": "wrapBashOperations.return.exec.wrappedOnData",
+          "deps": [
+            "src/engines/watchdog.ts::createRollingTailBuffer.return.push",
+            "src/estimators/hazard.ts::recordChunkInterval"
+          ]
+        },
+        {
+          "name": "wrapBashOperations.return.exec.evaluateAndAct",
+          "deps": [
+            "src/engines/watchdog.ts::stepWatchdogTick"
+          ]
+        },
+        {
+          "name": "wrapBashOperations.return.exec.evaluateAndAct.stepWatchdogTick.onPhaseChange",
+          "deps": []
+        },
+        {
+          "name": "wrapBashOperations.return.exec.emitReceipt",
+          "deps": [
+            "src/engines/watchdog.ts::createRollingTailBuffer.return.capturedBytes",
+            "src/engines/watchdog.ts::createRollingTailBuffer.return.toBuffer",
+            "src/engines/watchdog.ts::createRollingTailBuffer.return.totalBytes",
+            "src/engines/watchdog.ts::formatTimeoutReceipt"
+          ]
+        },
+        {
+          "name": "guardCodemodeCall",
+          "deps": []
+        },
+        {
+          "name": "guardCodemodeCall.return.patchScript",
+          "deps": [
+            "src/engines/watchdog.ts::patchCodemodeOptions"
+          ]
+        },
+        {
+          "name": "guardCodemodeCall.return.summarizeTimeout",
+          "deps": [
+            "src/engines/watchdog.ts::detectCodemodeTimeoutText",
+            "src/engines/watchdog.ts::formatCodemodeSummary",
+            "src/engines/watchdog.ts::isPlainRecord"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/estimators/hazard.ts",
+      "deps": [
+        "src/core/config.ts"
+      ],
+      "fns": [
+        {
+          "name": "erfcApprox",
+          "deps": []
+        },
+        {
+          "name": "createHazardStreamState",
+          "deps": []
+        },
+        {
+          "name": "updateFamilyQuantile",
+          "deps": []
+        },
+        {
+          "name": "classifyCommandFamily",
+          "deps": []
+        },
+        {
+          "name": "recordChunkInterval",
+          "deps": []
+        },
+        {
+          "name": "computePhiSuspicion",
+          "deps": [
+            "src/estimators/hazard.ts::erfcApprox",
+            "src/estimators/hazard.ts::recordChunkInterval"
+          ]
+        },
+        {
+          "name": "computeWallHazard",
+          "deps": [
+            "src/estimators/hazard.ts::classifyCommandFamily"
+          ]
+        },
+        {
+          "name": "evaluateSurvivalState",
+          "deps": [
+            "src/core/config.ts::clampUnit",
+            "src/core/config.ts::deriveFailFastPolicy",
+            "src/estimators/hazard.ts::computePhiSuspicion",
+            "src/estimators/hazard.ts::computeWallHazard"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/estimators/telemetry.ts",
+      "deps": [
+        "src/core/config.ts"
+      ],
+      "fns": [
+        {
+          "name": "initTelemetryState",
+          "deps": []
+        },
+        {
+          "name": "updateRhoEwma",
+          "deps": []
+        },
+        {
+          "name": "updatePrefillCostEwma",
+          "deps": []
+        },
+        {
+          "name": "canPruneHistoryThinking",
+          "deps": []
+        },
+        {
+          "name": "computeDynamicBand",
+          "deps": [
+            "src/core/config.ts::deriveCtxPolicy",
+            "src/estimators/telemetry.ts::canPruneHistoryThinking",
+            "src/estimators/telemetry.ts::updatePrefillCostEwma"
+          ]
+        },
+        {
+          "name": "observeTurnTelemetry",
+          "deps": [
+            "src/estimators/telemetry.ts::computeDynamicBand",
+            "src/estimators/telemetry.ts::updateRhoEwma"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/extensions/ctx_snr_plugin.ts",
+      "deps": [
+        "src/core/config.ts",
+        "src/engines/admission.ts",
+        "src/engines/epoch.ts"
+      ],
+      "fns": [
+        {
+          "name": "makeInstanceSessionId",
+          "deps": []
+        },
+        {
+          "name": "resolveSessionId",
+          "deps": []
+        },
+        {
+          "name": "parseOptionalNumberFlag",
+          "deps": []
+        },
+        {
+          "name": "extractTextFromParts",
+          "deps": []
+        },
+        {
+          "name": "hasNonTextParts",
+          "deps": []
+        },
+        {
+          "name": "registerCtxFlags",
+          "deps": []
+        },
+        {
+          "name": "readModelContext",
+          "deps": []
+        },
+        {
+          "name": "reconstructBranchTokens",
+          "deps": [
+            "src/engines/epoch.ts::estimateMessageTokens"
+          ]
+        },
+        {
+          "name": "handleToolResult",
+          "deps": [
+            "src/core/config.ts::resolveRuntimeConfig",
+            "src/engines/admission.ts::admitMixedToolBlocks",
+            "src/engines/admission.ts::admitToolOutput",
+            "src/engines/epoch.ts::estimateMessageTokens",
+            "src/extensions/ctx_snr_plugin.ts::readModelContext",
+            "src/extensions/ctx_snr_plugin.ts::resolveSessionId"
+          ]
+        },
+        {
+          "name": "handleTurnEnd",
+          "deps": [
+            "src/core/config.ts::resolveRuntimeConfig",
+            "src/engines/epoch.ts::estimateMessageTokens",
+            "src/engines/epoch.ts::planTurnBoundary",
+            "src/extensions/ctx_snr_plugin.ts::extractTextFromParts",
+            "src/extensions/ctx_snr_plugin.ts::hasNonTextParts",
+            "src/extensions/ctx_snr_plugin.ts::readModelContext",
+            "src/extensions/ctx_snr_plugin.ts::resolveSessionId"
+          ]
+        },
+        {
+          "name": "ctxSnrPlugin",
+          "deps": [
+            "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin.buildConfig",
+            "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin.persistState",
+            "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin.refreshLiveFlags",
+            "src/extensions/ctx_snr_plugin.ts::handleToolResult",
+            "src/extensions/ctx_snr_plugin.ts::handleTurnEnd",
+            "src/extensions/ctx_snr_plugin.ts::makeInstanceSessionId",
+            "src/extensions/ctx_snr_plugin.ts::readModelContext",
+            "src/extensions/ctx_snr_plugin.ts::reconstructBranchTokens",
+            "src/extensions/ctx_snr_plugin.ts::registerCtxFlags",
+            "src/extensions/ctx_snr_plugin.ts::resolveSessionId"
+          ]
+        },
+        {
+          "name": "ctxSnrPlugin.buildConfig",
+          "deps": [
+            "src/core/config.ts::resolveRuntimeConfig",
+            "src/extensions/ctx_snr_plugin.ts::parseOptionalNumberFlag"
+          ]
+        },
+        {
+          "name": "ctxSnrPlugin.persistState",
+          "deps": []
+        },
+        {
+          "name": "ctxSnrPlugin.refreshLiveFlags",
+          "deps": [
+            "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin.buildConfig"
+          ]
+        },
+        {
+          "name": "defaultCtxSnrPlugin",
+          "deps": [
+            "src/extensions/ctx_snr_plugin.ts::ctxSnrPlugin"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/extensions/fail_fast_plugin.ts",
+      "deps": [
+        "src/core/config.ts",
+        "src/engines/watchdog.ts"
+      ],
+      "fns": [
+        {
+          "name": "parsePositiveNumberFlag",
+          "deps": []
+        },
+        {
+          "name": "parseStrictnessFlag",
+          "deps": []
+        },
+        {
+          "name": "registerFailFastFlags",
+          "deps": []
+        },
+        {
+          "name": "emitLivenessNotice",
+          "deps": []
+        },
+        {
+          "name": "isPlainObject",
+          "deps": []
+        },
+        {
+          "name": "handleCodemodeHooks",
+          "deps": [
+            "src/core/config.ts::clampUnit",
+            "src/core/config.ts::resolveRuntimeConfig",
+            "src/core/config.ts::sigmoid",
+            "src/engines/watchdog.ts::detectCodemodeTimeoutText",
+            "src/engines/watchdog.ts::extractCodemodeTimeoutMs",
+            "src/engines/watchdog.ts::fitContentAndCodemodeSummary",
+            "src/engines/watchdog.ts::guardCodemodeCall",
+            "src/engines/watchdog.ts::guardCodemodeCall.return.patchScript",
+            "src/extensions/fail_fast_plugin.ts::isPlainObject"
+          ]
+        },
+        {
+          "name": "resolvePiBashExports",
+          "deps": []
+        },
+        {
+          "name": "failFastPlugin",
+          "deps": [
+            "src/engines/watchdog.ts::wrapBashOperations",
+            "src/extensions/fail_fast_plugin.ts::emitLivenessNotice",
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.readConfig",
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.readShellSettings",
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.updateSessionId",
+            "src/extensions/fail_fast_plugin.ts::handleCodemodeHooks",
+            "src/extensions/fail_fast_plugin.ts::registerFailFastFlags",
+            "src/extensions/fail_fast_plugin.ts::resolvePiBashExports"
+          ]
+        },
+        {
+          "name": "failFastPlugin.readConfig",
+          "deps": [
+            "src/core/config.ts::resolveRuntimeConfig",
+            "src/extensions/fail_fast_plugin.ts::parsePositiveNumberFlag",
+            "src/extensions/fail_fast_plugin.ts::parseStrictnessFlag"
+          ]
+        },
+        {
+          "name": "failFastPlugin.updateSessionId",
+          "deps": []
+        },
+        {
+          "name": "failFastPlugin.readShellSettings",
+          "deps": []
+        },
+        {
+          "name": "failFastPlugin.getBaseOps",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.readShellSettings"
+          ]
+        },
+        {
+          "name": "failFastPlugin.exec",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.getBaseOps"
+          ]
+        },
+        {
+          "name": "failFastPlugin.wrapBashOperations.getConfig",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.readConfig"
+          ]
+        },
+        {
+          "name": "failFastPlugin.wrapBashOperations.getSessionId",
+          "deps": []
+        },
+        {
+          "name": "failFastPlugin.wrapBashOperations.getTurnIndex",
+          "deps": []
+        },
+        {
+          "name": "failFastPlugin.wrapBashOperations.onLiveness",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::emitLivenessNotice"
+          ]
+        },
+        {
+          "name": "failFastPlugin.piExports.createBashToolDefinition.spawnHook",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.readShellSettings"
+          ]
+        },
+        {
+          "name": "failFastPlugin.return.getConfig",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin.readConfig"
+          ]
+        },
+        {
+          "name": "defaultFailFastPlugin",
+          "deps": [
+            "src/extensions/fail_fast_plugin.ts::failFastPlugin"
+          ]
+        }
+      ]
+    }
+  ]
+}

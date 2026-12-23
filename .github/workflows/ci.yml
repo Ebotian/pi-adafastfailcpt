@@ -20,7 +20,7 @@ jobs:
         run: bun install
       - name: Lint & format check (Biome)
         run: bun run lint
-      - name: Strict 4-layer DAG & portability check
+      - name: Strict 6-layer DAG & portability check
         run: bun run check:dag
       - name: TypeScript typecheck
         run: bun run typecheck
@@ -28,13 +28,18 @@ jobs:
         run: bun run test
       - name: Build dist JS + declarations
         run: bun run build
-      - name: Packed tarball import smoke test (Node ESM + Bun)
+      - name: Pack and verify tarball (Node ESM + Bun + NodeNext types)
         run: |
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           npm pack --pack-destination "$tmp"
-          tarball=$(ls "$tmp"/pi-adafastfailcpt-*.tgz)
+          tarball=$(find "$tmp" -maxdepth 1 -name 'pi-adafastfailcpt-*.tgz' | head -n 1)
+          test -f "$tarball"
+          if grep -Eq '^package/(todo|qa|tests|evidence)/|\.log$' < <(tar -tzf "$tarball"); then
+            echo "ERROR: tarball contains forbidden paths" >&2
+            exit 1
+          fi
           mkdir -p "$tmp/node_modules/pi-adafastfailcpt"
           tar -xzf "$tarball" -C "$tmp/node_modules/pi-adafastfailcpt" --strip-components=1
           cat > "$tmp/check.mjs" <<'EOF'
@@ -54,3 +59,26 @@ jobs:
           EOF
           node "$tmp/check.mjs"
           bun "$tmp/check.mjs"
+          cat > "$tmp/check.ts" <<'EOF'
+          import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+          import { ctxSnrPlugin, failFastPlugin } from "pi-adafastfailcpt";
+          import ctxDefault from "pi-adafastfailcpt/ctx-snr";
+          import ffDefault from "pi-adafastfailcpt/fail-fast";
+          export const verify = [ctxSnrPlugin, failFastPlugin, ctxDefault, ffDefault];
+          export type _Api = ExtensionAPI;
+          EOF
+          cat > "$tmp/tsconfig.json" <<'EOF'
+          {
+            "compilerOptions": {
+              "target": "ES2022",
+              "module": "NodeNext",
+              "moduleResolution": "NodeNext",
+              "strict": true,
+              "skipLibCheck": true,
+              "noEmit": true
+            },
+            "include": ["check.ts"]
+          }
+          EOF
+          ln -s "$PWD/node_modules/@earendil-works" "$tmp/node_modules/@earendil-works"
+          bunx tsc -p "$tmp/tsconfig.json"

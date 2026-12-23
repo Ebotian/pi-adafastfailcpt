@@ -14,7 +14,7 @@ Zero runtime dependencies · pure `node:*` APIs · compatible with Node/jiti and
 
 - **Survival-Hazard Fail-Fast Watchdog (`src/extensions/fail_fast_plugin.ts`)**
   - Decorates Pi's native `createLocalBashOperations` via streaming `onData` without reimplementing shell spawn, inheriting `shellPath` and `shellCommandPrefix` from `pi.getSettings()` (or explicit `FailFastPluginOptions`).
-  - Combines a bounded 64-slot Φ-accrual silence detector with an online asymmetric pinball-loss Weibull wall hazard per command family (`<= 32` families), keeping active long builds alive while catching silent hangs.
+  - Combines a bounded 64-slot Φ-accrual silence detector with an online tail-scale wall-hazard tracker per command family (`<= 32` families) and recent-progress protection (keeping active long builds alive while catching silent hangs; opt into legacy wall-only termination via `legacyWallKillWhileActive`).
   - Emits non-blocking `ctx.ui.setStatus` notices in TUI/RPC modes, structured `exit_code: 124` timeout receipts on actual timeout/watchdog termination (leaving normal `exit 124` untouched by default) with rolling tail capture (`tail <= 2048 B` post-UTF-8-decode + disk spill pointer + truncation metadata), and patches/summarizes `codemode` script timeouts (co-budgeted with body text within the active model window allowance; inline `completed_calls` previews stay compact while `calls_ptr` on disk preserves the lossless `details.calls` array).
 
 ## Install
@@ -24,7 +24,7 @@ Zero runtime dependencies · pure `node:*` APIs · compatible with Node/jiti and
 pi install npm:pi-adafastfailcpt
 
 # Or directly from GitHub
-pi install git:github.com/Ebotian/pi-adafastfailcpt@v0.1.0
+pi install git:github.com/Ebotian/pi-adafastfailcpt@v0.3.0
 
 # Try once without modifying settings
 pi -e npm:pi-adafastfailcpt
@@ -56,19 +56,20 @@ In `~/.pi/agent/settings.json`, load only one extension if desired:
 | `fail_fast_plugin` | `--ff-max-bash-sec <sec>`    | unset                        | Optional deterministic wall-clock cap for bash calls    |
 | `fail_fast_plugin` | `--ff-max-codemode-ms <ms>`  | unset                        | Optional deterministic timeout cap for codemode scripts |
 
-## Architecture (Strict 4-Layer DAG)
+## Architecture (Strict 6-Layer DAG)
 
 ```text
 L0  src/core/         config.ts, entropy.ts, spill.ts           (0 internal deps)
 L1  src/estimators/   telemetry.ts, hazard.ts                   (-> L0 config)
-L2  src/engines/      admission.ts, epoch.ts, watchdog.ts       (-> L0/L1 only)
-L3  src/extensions/   ctx_snr_plugin.ts, fail_fast_plugin.ts    (-> L0/L2 only)
-    src/index.ts                                                (public API barrel)
+L2  src/engines/      admission.ts, epoch.ts, process.ts        (-> L0/L1 only)
+L3  src/engines/      watchdog.ts                               (-> L0/L2 only)
+L4  src/extensions/   ctx_snr_plugin.ts, fail_fast_plugin.ts    (-> L0/L2/L3 only)
+L5  src/index.ts                                                (public API barrel -> L2/L3/L4)
 ```
 
 ### Coexistence with `pi-cache-optimizer`
 
-`ctx_snr_plugin` hooks only `session_start`, `model_select`, `input` (read-only baseline reset), `turn_start`, `tool_call`, `tool_result`, and `turn_end`. It does not touch `before_provider_request`, `before_provider_headers`, `before_agent_start`, or `cache_warming_decision`.
+`ctx_snr_plugin` hooks only `session_start`, `session_compact`, `session_tree`, `model_select`, `input` (read-only baseline reset), `turn_start`, `tool_call`, `tool_result`, and `turn_end`. It does not touch `before_provider_request`, `before_provider_headers`, `before_agent_start`, or `cache_warming_decision`.
 
 ## Programmatic API
 
@@ -89,7 +90,7 @@ import {
 ## Development
 
 ```bash
-bun run check        # Biome lint + strict 4-layer DAG + typecheck + tests + build + pack dry-run
+bun run check        # Biome lint + strict 6-layer DAG + typecheck + tests + build + pack dry-run
 bun run typecheck    # Verify src/ (node-only) and tests/scripts (node+bun) with tsc
 bun run build        # Emit dist/*.js and dist/*.d.ts for native Node ESM consumers
 bun test tests/      # Portable unit & subprocess integration tests

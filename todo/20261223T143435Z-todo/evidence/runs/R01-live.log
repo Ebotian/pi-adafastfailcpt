@@ -1,0 +1,2 @@
+{"tier":"live","case":"harness","samples":14,"metrics":{"negative_checks_passed":11,"root_exports_verified":93,"baseline_test_files":14,"sanitizer_verified":true}}
+{"qa_ok":true,"tier":"live","case":"harness","ts":"20261223T150118Z","head":"d98ca6f7cb65ce4fb800cd5a550cd7f69853446a","samples":14,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"negative_checks_passed":11,"root_exports_verified":93,"baseline_test_files":14,"sanitizer_verified":true}}

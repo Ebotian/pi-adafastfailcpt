@@ -1,0 +1,22 @@
+environment {"node":"v26.15.0","platform":"linux","arch":"x64","umask":"22","pi":"1.11.0"}
+disk {"file":"644","session":"755","bytes":60000,"restore":["rg","-n","<pat>"]}
+join {"joined":4097,"budget":4096,"modified":false}
+zero-share {"rawTextSum":65538,"budget":32768}
+order {"layout":["text","image","text"],"afterBeforeImage":true,"joined":4095}
+tiny {"budget":256,"actual":342}
+branch {"branchEstimate":4201,"projected":[["compactionSummary","summary"],["user","ok"]]}
+hooks {"imageTok":0,"imageEstimate":1200,"visible":7809,"structured":100000,"events":["session_start","model_select","input","turn_start","tool_call","tool_result","turn_end"]}
+unicode {"hoistedWellFormed":false}
+anchor {"epoch":1,"files_written":[],"verified_addrs_urls":["https://example.org/test"],"mentioned_addrs_urls":["https://example.org/test"],"failed_cmds":[],"compacted_ptrs":[]}
+quickjs {"calls":0,"cause":"Script timed out: Execution timed out after 50 ms","classified":{"timedOut":true,"timeoutMs":50,"fromSpill":false},"summary":null}
+parser {"header":"// @options: {\"timeout_ms\":0}","original":"rejected","after":{"timeoutMs":200}}
+parser {"header":"// @options: {\"timeout_ms\":1.9}","original":"rejected","after":{"timeoutMs":1}}
+parser {"header":"//@options: not options","original":{},"after":{}}
+parser {"header":"// @options: {\"timeout_ms\":10000}","original":{"timeoutMs":10000},"after":{"timeoutMs":200}}
+tail {"nearestRankP95":60,"estimate":271.8,"classGpp":{"family":"default","baseQuantileSec":260},"classCompound":{"family":"fast_io","baseQuantileSec":60}}
+ring {"sum":5500,"actual":6400}
+active {"phase":"terminate","silence":0,"reason":"wall_hazard"}
+bash {"command":"exit 124","exit":124,"receipt":false}
+bash {"command":"printf ok; sleep 1","exit":124,"receipt":true}
+diskTime {"bytes":131072,"samples":20,"medianMs":2.2220259999999143,"p95Ms":3.2259729999999536,"peakKiB":198968}
+diskTime {"bytes":1048576,"samples":20,"medianMs":15.990342999999939,"p95Ms":17.60317299999997,"peakKiB":242800}

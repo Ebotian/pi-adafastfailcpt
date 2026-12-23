@@ -16,14 +16,32 @@ import {
 	verifyExistingSpillReadable,
 } from "../core/spill.ts";
 import {
+	canPruneHistoryThinking,
+	computeDynamicBand,
 	type DynamicBand,
 	initTelemetryState,
 	type ModelMetadataLike,
 	observeTurnTelemetry,
+	type PrefillCostObservation,
+	type RhoObservation,
 	type TelemetryState,
+	updatePrefillCostEwma,
+	updateRhoEwma,
 } from "../estimators/telemetry.ts";
 
-export type { DynamicBand, ModelMetadataLike, TelemetryState };
+export {
+	canPruneHistoryThinking,
+	computeDynamicBand,
+	type DynamicBand,
+	initTelemetryState,
+	type ModelMetadataLike,
+	observeTurnTelemetry,
+	type PrefillCostObservation,
+	type RhoObservation,
+	type TelemetryState,
+	updatePrefillCostEwma,
+	updateRhoEwma,
+};
 
 export const STATE_ANCHOR_MAX_TOK = 400;
 export const TOMBSTONE_EST_TOK = 150;
@@ -238,9 +256,17 @@ function parseExistingCtxPtr(text: string): CtxPtrRecord | null {
 
 function formatTombstone(rec: CtxPtrRecord): string {
 	const compact: CtxPtrRecord = {
-		...rec,
+		ctx_ptr: true,
+		ptr: rec.ptr,
+		bytes: rec.bytes,
+		est_tok: rec.est_tok,
+		gz_ratio: rec.gz_ratio,
+		uniq_line_ratio: rec.uniq_line_ratio,
+		entropy: rec.entropy,
+		exit_code: rec.exit_code,
 		cmd_sig: rec.cmd_sig.slice(0, 80),
 		anchors: rec.anchors.slice(0, 5),
+		restore: rec.restore,
 	};
 	return JSON.stringify(compact);
 }
@@ -485,17 +511,18 @@ function isNetworkVerificationCall(
 		);
 	}
 	if (meta.name === "bash" || meta.name === "codemode") {
-		for (const seg of parseShellSegments(meta.command)) {
-			if (!NETWORK_PROBE_BINS.has(seg.bin)) continue;
-			if (seg.argsText.includes(url)) return true;
-			for (const tok of seg.argsText.split(/\s+/)) {
-				const cleaned = tok.replace(/^["']+|["']+$/g, "");
-				if (
-					cleaned.startsWith("http") &&
-					normalizeUrlForMatch(cleaned) === targetNorm
-				) {
-					return true;
-				}
+		const segments = parseShellSegments(meta.command);
+		// Compound, short-circuit, or piped commands cannot prove a URL was actually probed.
+		if (segments.length !== 1) return false;
+		const seg = segments[0];
+		if (!seg || !NETWORK_PROBE_BINS.has(seg.bin)) return false;
+		for (const tok of seg.argsText.split(/\s+/)) {
+			const cleaned = tok.replace(/^["']+|["']+$/g, "");
+			if (
+				cleaned.startsWith("http") &&
+				normalizeUrlForMatch(cleaned) === targetNorm
+			) {
+				return true;
 			}
 		}
 	}
@@ -514,6 +541,9 @@ function isExecInspectionCall(
 	if (!meta) return false;
 	if (meta.name === "codemode" || meta.name === "cm_pty") return true;
 	if (meta.name !== "bash") return false;
+	if (meta.command.includes("||") || meta.command.includes("&&")) {
+		return false;
+	}
 	return parseShellSegments(meta.command).some(
 		(seg) => seg.bin.length > 0 && !NON_INSPECTION_BINS.has(seg.bin),
 	);
@@ -646,7 +676,11 @@ export function extractConfirmedWrites(
 				}
 				const nested =
 					msg.nestedCalls ?? entry.sourceEntry.message?.nestedCalls;
-				if (nested && Array.isArray(nested.calls)) {
+				if (
+					nested &&
+					nested.complete !== false &&
+					Array.isArray(nested.calls)
+				) {
 					for (const item of nested.calls) {
 						if (!isPlainRecord(item)) continue;
 						const name = typeof item.name === "string" ? item.name : "";
@@ -729,6 +763,7 @@ export function buildStateAnchor(opts: {
 	readonly extraPatterns?: readonly RegExp[];
 	readonly spillDir?: string;
 	readonly displayDir?: string;
+	readonly sessionId?: string;
 	readonly skipDiskWrite?: boolean;
 	readonly trustedExistingPtrs?: ReadonlySet<string>;
 }): StateAnchor {
@@ -788,6 +823,7 @@ export function buildStateAnchor(opts: {
 						: verifyExistingSpillReadable(existing, {
 								...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 								...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+								...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
 								...(opts.skipDiskWrite !== undefined
 									? { skipDiskWrite: opts.skipDiskWrite }
 									: {}),
@@ -802,9 +838,9 @@ export function buildStateAnchor(opts: {
 						: extractGenericAnchors(text, 4, extra);
 					for (const a of errAnchors) {
 						if (a.startsWith("0x")) {
-							mentionedAddrsUrls.add(a);
+							if (!verifiedAddrsUrls.has(a)) mentionedAddrsUrls.add(a);
 						} else if (a.startsWith("http") && !isMalformedUrlFragment(a)) {
-							mentionedAddrsUrls.add(a);
+							if (!verifiedAddrsUrls.has(a)) mentionedAddrsUrls.add(a);
 						}
 					}
 				} else {
@@ -818,14 +854,16 @@ export function buildStateAnchor(opts: {
 								continue;
 							}
 							if (execOk && isNetworkVerificationCall(meta, a)) {
+								mentionedAddrsUrls.delete(a);
 								verifiedAddrsUrls.add(a);
-							} else {
+							} else if (!verifiedAddrsUrls.has(a)) {
 								mentionedAddrsUrls.add(a);
 							}
 						} else if (a.startsWith("0x")) {
 							if (execOk && isExecInspectionCall(meta)) {
+								mentionedAddrsUrls.delete(a);
 								verifiedAddrsUrls.add(a);
-							} else {
+							} else if (!verifiedAddrsUrls.has(a)) {
 								mentionedAddrsUrls.add(a);
 							}
 						}
@@ -838,7 +876,19 @@ export function buildStateAnchor(opts: {
 		}
 	}
 
-	const mentionedSlice = [...mentionedAddrsUrls].slice(-6);
+	// Redact sensitive credentials/tokens/passwords from anchor fields.
+	const mentionedSlice = [...mentionedAddrsUrls]
+		.filter((x) => !verifiedAddrsUrls.has(x))
+		.map((s) =>
+			s
+				.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi, "$1<REDACTED>")
+				.replace(
+					/((?:api_key|token|password|secret)\s*[:=]\s*)[^\s"',;&]+/gi,
+					"$1<REDACTED>",
+				)
+				.replace(/(https?:\/\/)[^/@\s]+:[^/@\s]+@/gi, "$1<REDACTED>@"),
+		)
+		.slice(-6);
 	const mutableAnchor: {
 		epoch: number;
 		files_written: string[];
@@ -849,11 +899,31 @@ export function buildStateAnchor(opts: {
 	} = {
 		epoch: opts.epoch,
 		files_written: confirmed.filesWritten.slice(-8),
-		verified_addrs_urls: [...verifiedAddrsUrls].slice(-10),
+		verified_addrs_urls: [...verifiedAddrsUrls]
+			.map((s) =>
+				s
+					.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi, "$1<REDACTED>")
+					.replace(
+						/((?:api_key|token|password|secret)\s*[:=]\s*)[^\s"',;&]+/gi,
+						"$1<REDACTED>",
+					)
+					.replace(/(https?:\/\/)[^/@\s]+:[^/@\s]+@/gi, "$1<REDACTED>@"),
+			)
+			.slice(-10),
 		...(mentionedSlice.length > 0
 			? { mentioned_addrs_urls: mentionedSlice }
 			: {}),
-		failed_cmds: confirmed.failedCmds.slice(-5),
+		failed_cmds: confirmed.failedCmds
+			.map((s) =>
+				s
+					.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi, "$1<REDACTED>")
+					.replace(
+						/((?:api_key|token|password|secret)\s*[:=]\s*)[^\s"',;&]+/gi,
+						"$1<REDACTED>",
+					)
+					.replace(/(https?:\/\/)[^/@\s]+:[^/@\s]+@/gi, "$1<REDACTED>@"),
+			)
+			.slice(-5),
 		compacted_ptrs: [...ptrs].slice(-8),
 	};
 
@@ -963,6 +1033,56 @@ export function evaluateNlWrapup(opts: {
 	};
 }
 
+function eligibleHistory(
+	entry: ProjectedEntryLike,
+	provenance: string | undefined,
+	allowPruneThinking: boolean,
+	forcePruneThinking: boolean,
+): { readonly canPruneThinking: boolean; readonly canEvictTool: boolean } {
+	const id = entry.sourceEntry?.id;
+	if (typeof id !== "string" || id.trim() === "") {
+		return { canPruneThinking: false, canEvictTool: false };
+	}
+	const primary = entry.messages[0];
+	if (!primary || primary.role === "user") {
+		return { canPruneThinking: false, canEvictTool: false };
+	}
+	if (primary.role === "toolResult") {
+		return { canPruneThinking: false, canEvictTool: true };
+	}
+	if (primary.role === "assistant" && Array.isArray(primary.content)) {
+		if (!allowPruneThinking) {
+			return { canPruneThinking: false, canEvictTool: false };
+		}
+		if (forcePruneThinking) {
+			return { canPruneThinking: true, canEvictTool: false };
+		}
+		// Never strip signed, encrypted, or redacted thinking blocks.
+		const hasProtectedBlock = primary.content.some(
+			(b) =>
+				b.type === "redacted_thinking" ||
+				(b.type === "thinking" &&
+					(b.thinkingSignature !== undefined ||
+						b.signature !== undefined ||
+						b.encrypted_content !== undefined ||
+						b.redacted === true)),
+		);
+		if (hasProtectedBlock) {
+			return { canPruneThinking: false, canEvictTool: false };
+		}
+		// Require explicit known non-restricted source provenance unless forced.
+		const prov = (provenance ?? "").trim();
+		if (
+			!prov ||
+			/anthropic|deepseek|google|gemini|vertex|bedrock/i.test(prov)
+		) {
+			return { canPruneThinking: false, canEvictTool: false };
+		}
+		return { canPruneThinking: true, canEvictTool: false };
+	}
+	return { canPruneThinking: false, canEvictTool: false };
+}
+
 export function selectEpochActions(opts: {
 	readonly entries: readonly ProjectedEntryLike[];
 	readonly epoch: number;
@@ -974,6 +1094,7 @@ export function selectEpochActions(opts: {
 	readonly flat?: boolean;
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly skipDiskWrite?: boolean;
+	readonly forcePruneThinking?: boolean;
 }): EpochSelectionResult {
 	const rhoHat = opts.band.state.rhoHat;
 	const policy = opts.band.policy;
@@ -985,29 +1106,12 @@ export function selectEpochActions(opts: {
 	let turnCounter = 0;
 	let reconstructedTok = 0;
 
+	// Pass 1: compute turn indices, total tokens, and recent action window ONLY
+	// (do NOT pre-bind cmdByCallId across future entries, preventing reused-ID leaks).
 	for (const entry of opts.entries) {
 		const primary = entry.messages[0];
 		if (primary?.role === "assistant") {
 			turnCounter += 1;
-			if (Array.isArray(primary.content)) {
-				for (const b of primary.content) {
-					if (b.type === "toolCall" && typeof b.id === "string") {
-						const args = isPlainRecord(b.arguments) ? b.arguments : {};
-						const sig =
-							typeof args.command === "string"
-								? args.command
-								: typeof args.path === "string"
-									? args.path
-									: typeof args.code === "string"
-										? args.code.slice(0, 120)
-										: "";
-						cmdByCallId.set(
-							b.id,
-							sig.replace(/\s+/g, " ").trim().slice(0, 120),
-						);
-					}
-				}
-			}
 		}
 		entryTurns.push(turnCounter);
 		for (const msg of entry.messages) {
@@ -1046,20 +1150,78 @@ export function selectEpochActions(opts: {
 		strippedContent: Record<string, unknown>[];
 	}> = [];
 	const existingPtrPaths: string[] = [];
+	const seenEntryIds = new Set<string>();
+	let currentProvenance: string | undefined;
 
 	for (let i = 0; i < opts.entries.length; i += 1) {
 		const entry = opts.entries[i];
 		if (!entry) continue;
+		const srcType = entry.sourceEntry?.type;
+		if (srcType === "model_change") {
+			const prov = [
+				typeof entry.sourceEntry.provider === "string"
+					? entry.sourceEntry.provider
+					: "",
+				typeof entry.sourceEntry.modelId === "string"
+					? entry.sourceEntry.modelId
+					: "",
+			]
+				.join(" ")
+				.trim();
+			currentProvenance = prov || undefined;
+			continue;
+		}
 		const primary = entry.messages[0];
 		if (!primary) continue;
+		const entryId = entry.sourceEntry.id;
+		if (seenEntryIds.has(entryId)) continue;
+		seenEntryIds.add(entryId);
 		const turn = entryTurns[i] ?? 0;
 		const age = Math.max(0, turnCounter - turn);
 
-		// Never touch user turns or toolCall action spine.
-		if (primary.role === "user") continue;
+		// Streaming single-pass toolCall binding so reused IDs never leak forward/backward.
+		if (primary.role === "assistant" && Array.isArray(primary.content)) {
+			for (const b of primary.content) {
+				if (b.type === "toolCall" && typeof b.id === "string") {
+					const args = isPlainRecord(b.arguments) ? b.arguments : {};
+					const sig =
+						typeof args.command === "string"
+							? args.command
+							: typeof args.path === "string"
+								? args.path
+								: typeof args.code === "string"
+									? args.code.slice(0, 120)
+									: "";
+					cmdByCallId.delete(b.id);
+					cmdByCallId.set(b.id, sig.replace(/\s+/g, " ").trim().slice(0, 120));
+				}
+			}
+		}
+
+		const msgProvenance =
+			primary.role === "assistant"
+				? [
+						typeof primary.provider === "string" ? primary.provider : "",
+						typeof primary.api === "string" ? primary.api : "",
+						typeof primary.model === "string" ? primary.model : "",
+						typeof entry.sourceEntry.provider === "string"
+							? entry.sourceEntry.provider
+							: "",
+					]
+						.join(" ")
+						.trim()
+				: "";
+		const elig = eligibleHistory(
+			entry,
+			primary.role === "assistant"
+				? msgProvenance || currentProvenance
+				: undefined,
+			opts.band.allowPruneThinking,
+			opts.forcePruneThinking === true,
+		);
 
 		if (
-			opts.band.allowPruneThinking &&
+			elig.canPruneThinking &&
 			primary.role === "assistant" &&
 			age >= policy.keepRecentTurns &&
 			Array.isArray(primary.content)
@@ -1086,7 +1248,11 @@ export function selectEpochActions(opts: {
 					}
 				}
 			}
-		} else if (primary.role === "toolResult" && age >= policy.minToolAge) {
+		} else if (
+			elig.canEvictTool &&
+			primary.role === "toolResult" &&
+			age >= policy.minToolAge
+		) {
 			const hasNonText =
 				Array.isArray(primary.content) &&
 				primary.content.some((b) => b.type !== "text");
@@ -1117,6 +1283,7 @@ export function selectEpochActions(opts: {
 						const isReadable = verifyExistingSpillReadable(blockPtr, {
 							...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 							...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+							...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
 							...(opts.skipDiskWrite !== undefined
 								? { skipDiskWrite: opts.skipDiskWrite }
 								: {}),
@@ -1182,6 +1349,7 @@ export function selectEpochActions(opts: {
 				const isReadable = verifyExistingSpillReadable(existingPtr, {
 					...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 					...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+					...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
 					...(opts.skipDiskWrite !== undefined
 						? { skipDiskWrite: opts.skipDiskWrite }
 						: {}),
@@ -1220,6 +1388,10 @@ export function selectEpochActions(opts: {
 					typeof primary.toolCallId === "string"
 						? primary.toolCallId
 						: entry.sourceEntry.id;
+				const cmdSig = cmdByCallId.get(callId) ?? "";
+				if (typeof primary.toolCallId === "string") {
+					cmdByCallId.delete(primary.toolCallId);
+				}
 				toolCandidates.push({
 					entryId: entry.sourceEntry.id,
 					turn,
@@ -1228,7 +1400,7 @@ export function selectEpochActions(opts: {
 					reclaimTok,
 					rawText,
 					callId,
-					cmdSig: cmdByCallId.get(callId) ?? "",
+					cmdSig,
 					isError: primary.isError === true,
 					existingPtr,
 					gzRatio,
@@ -1273,6 +1445,13 @@ export function selectEpochActions(opts: {
 	let rawEditsReclaimedTok = 0;
 
 	for (const tc of thinkCandidates) {
+		if (
+			currentTok - rawEditsReclaimedTok + STATE_ANCHOR_MAX_TOK <=
+				opts.band.targetLowTok &&
+			rawEditsReclaimedTok - STATE_ANCHOR_MAX_TOK >= opts.band.minReclaimTok
+		) {
+			break;
+		}
 		edits.push({
 			type: "context_edit",
 			targetId: tc.entryId,
@@ -1385,6 +1564,9 @@ export function selectEpochActions(opts: {
 				...(opts.skipDiskWrite !== undefined
 					? { skipDiskWrite: opts.skipDiskWrite }
 					: {}),
+				...(opts.forcePruneThinking !== undefined
+					? { forcePruneThinking: opts.forcePruneThinking }
+					: {}),
 			});
 			if (built.status === "failed") {
 				continue;
@@ -1443,6 +1625,7 @@ export function selectEpochActions(opts: {
 		trustedExistingPtrs: new Set(compactedPtrs),
 		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
 		...(opts.skipDiskWrite !== undefined
 			? { skipDiskWrite: opts.skipDiskWrite }
 			: {}),
@@ -1559,6 +1742,9 @@ export function planTurnBoundary(opts: {
 					: {}),
 				...(opts.skipDiskWrite !== undefined
 					? { skipDiskWrite: opts.skipDiskWrite }
+					: {}),
+				...(opts.forcePruneThinking !== undefined
+					? { forcePruneThinking: opts.forcePruneThinking }
 					: {}),
 			})
 		: {

@@ -2,11 +2,23 @@
 // Module deps: mod.config, mod.entropy, mod.spill ONLY.
 
 import {
+	B_0,
 	B_CAP,
 	B_MIN,
 	type CtxPolicy,
 	clampUnit,
+	deriveCtxPolicy,
+	deriveFailFastPolicy,
+	type FailFastPolicy,
+	type HardCaps,
+	type ModelCompatMetadata,
+	type ModelCostMetadata,
+	type ModelMetadataLike,
+	type RuntimeConfig,
+	type RuntimeConfigInput,
+	resolveRuntimeConfig,
 	sigmoid,
+	W_REF,
 } from "../core/config.ts";
 import {
 	computeEffectiveEntropy,
@@ -17,12 +29,61 @@ import {
 	sliceUtf8HeadTail,
 } from "../core/entropy.ts";
 import {
+	atomicSpillBytes,
 	buildCtxPtrRecord,
+	CTX_PTR_MARKER,
 	type CtxPtrRecord,
 	fitCtxPtrHeader,
+	getDefaultSpillDir,
+	readSpillTextIfReadable,
+	readTailTextIfReadable,
 	removeSpillFile,
 	resolveSpillPaths,
+	type SpillPaths,
+	type SpillStatus,
+	sanitizeToken,
+	verifyExistingSpillReadable,
 } from "../core/spill.ts";
+
+export {
+	atomicSpillBytes,
+	B_0,
+	B_CAP,
+	B_MIN,
+	buildCtxPtrRecord,
+	CTX_PTR_MARKER,
+	type CtxPolicy,
+	type CtxPtrRecord,
+	clampUnit,
+	computeEffectiveEntropy,
+	computeGzRatio,
+	computeUniqLineRatio,
+	deriveCtxPolicy,
+	deriveFailFastPolicy,
+	extractGenericAnchors,
+	type FailFastPolicy,
+	fitCtxPtrHeader,
+	foldLowEntropyText,
+	getDefaultSpillDir,
+	type HardCaps,
+	type ModelCompatMetadata,
+	type ModelCostMetadata,
+	type ModelMetadataLike,
+	type RuntimeConfig,
+	type RuntimeConfigInput,
+	readSpillTextIfReadable,
+	readTailTextIfReadable,
+	removeSpillFile,
+	resolveRuntimeConfig,
+	resolveSpillPaths,
+	type SpillPaths,
+	type SpillStatus,
+	sanitizeToken,
+	sigmoid,
+	sliceUtf8HeadTail,
+	verifyExistingSpillReadable,
+	W_REF,
+};
 
 export const B_DEREF = 32_768;
 
@@ -32,6 +93,69 @@ const SLICE_SEP = "\n---slice---\n";
 const CM_OUT_PTR_RX = /[^\s"';|&<>)]*\/\.cm-out\/[^\s"';|&<>)]+\.(?:log|json)/g;
 const TRANSFORM_FILTER_BIN_RX =
 	/(?:^|[;&|]\s*|\s+)(?:rg|grep|egrep|fgrep|sed|awk|head|tail|cut|jq|python3?|bun|node)(?:\s|$)/i;
+const READ_DEREF_BIN_RX =
+	/^(?:cat|head|tail|rg|grep|egrep|fgrep|sed|awk|cut|jq|less|more|nl|wc|python3?|bun|node|bat|xxd|hexdump|strings)$/i;
+const NON_DEREF_BIN_RX =
+	/^(?:echo|printf|mv|rm|touch|mkdir|ln|chmod|chown|tee)$/i;
+
+export function measureTextView(parts: readonly string[]): number {
+	if (parts.length === 0) return 0;
+	let total = parts.length - 1;
+	for (const p of parts) {
+		total += Buffer.byteLength(p, "utf8");
+	}
+	return total;
+}
+
+export function allocateRuns(opts: {
+	readonly sizes: readonly number[];
+	readonly budgetBytes: number;
+	readonly fixedReserveBytes?: number;
+	readonly separatorCount?: number;
+}): {
+	readonly feasible: boolean;
+	readonly shares: readonly number[];
+	readonly remainingBytes: number;
+} {
+	const reserve = Math.max(0, Math.floor(opts.fixedReserveBytes ?? 0));
+	const seps =
+		opts.separatorCount !== undefined
+			? Math.max(0, Math.floor(opts.separatorCount))
+			: measureTextView(Array.from({ length: opts.sizes.length }, () => ""));
+	const net = Math.floor(opts.budgetBytes) - reserve - seps;
+	if (opts.sizes.length === 0) {
+		return {
+			feasible: net >= 0,
+			shares: [],
+			remainingBytes: net,
+		};
+	}
+	if (net < 0) {
+		return {
+			feasible: false,
+			shares: opts.sizes.map(() => 0),
+			remainingBytes: net,
+		};
+	}
+	const shares = new Array<number>(opts.sizes.length).fill(0);
+	const ordered = opts.sizes
+		.map((size, idx) => ({ size: Math.max(0, Math.floor(size)), idx }))
+		.sort((a, b) => a.size - b.size || a.idx - b.idx);
+	let remaining = net;
+	for (let k = 0; k < ordered.length; k += 1) {
+		const item = ordered[k];
+		if (!item) continue;
+		const fair = Math.floor(remaining / (ordered.length - k));
+		const alloc = Math.min(item.size, fair);
+		shares[item.idx] = alloc;
+		remaining -= alloc;
+	}
+	return {
+		feasible: net >= 0,
+		shares,
+		remainingBytes: remaining,
+	};
+}
 
 function normalizeDirPrefix(dir?: string): string | null {
 	const trimmed = dir?.trim().replace(/\/+$/, "");
@@ -68,16 +192,49 @@ function extractSpillDerefInfo(
 
 	const isPureOutputRedirect = (startIdx: number): boolean => {
 		const before = sig.slice(0, startIdx);
-		return /(?:^|[\s\d])>>?\s*["'`]?$/.test(before);
+		if (/(?:^|[\s\d])>>?\s*["'`]?$/.test(before)) return true;
+		if (/(?:^|\s)(?:-o|--output|--out)(?:=|\s+)["'`]?$/.test(before)) {
+			return true;
+		}
+		if (/(?:^|[|;&]\s*)tee\s+[^|;&]*$/i.test(before)) return true;
+		return false;
 	};
 
-	let sourcePtr: string | null = null;
+	const tokens: Array<{ raw: string; idx: number }> = [];
 	const tokenRx = /(?:"[^"]*"|'[^']*'|\S+)/g;
 	for (const match of sig.matchAll(tokenRx)) {
-		const raw = match[0];
-		const idx = match.index ?? 0;
-		if (!raw || isPureOutputRedirect(idx)) continue;
-		const hit = matchesCandidate(raw);
+		if (match[0]) {
+			tokens.push({ raw: match[0], idx: match.index ?? 0 });
+		}
+	}
+	const firstBinRaw = tokens[0] ? stripQuotes(tokens[0].raw) : "";
+	const firstBin = (firstBinRaw.split("/").pop() ?? firstBinRaw).toLowerCase();
+
+	const strippedSig = stripQuotes(sig);
+	const isDirectPath = matchesCandidate(sig) === strippedSig;
+
+	if (!isDirectPath) {
+		if (NON_DEREF_BIN_RX.test(firstBin)) {
+			return null;
+		}
+		if (firstBin === "cp") {
+			// In `cp src dst`, reject if pointer only appears as destination.
+			const lastTok = tokens[tokens.length - 1];
+			const lastHit = lastTok ? matchesCandidate(lastTok.raw) : null;
+			const nonLastHit = tokens
+				.slice(1, -1)
+				.some((t) => matchesCandidate(t.raw) !== null);
+			if (lastHit && !nonLastHit) return null;
+		}
+		if (!READ_DEREF_BIN_RX.test(firstBin)) {
+			return null;
+		}
+	}
+
+	let sourcePtr: string | null = null;
+	for (const tok of tokens) {
+		if (isPureOutputRedirect(tok.idx)) continue;
+		const hit = matchesCandidate(tok.raw);
 		if (hit) {
 			sourcePtr = hit;
 			break;
@@ -85,7 +242,6 @@ function extractSpillDerefInfo(
 	}
 	if (!sourcePtr) return null;
 
-	const strippedSig = stripQuotes(sig);
 	const isDirectReadPath = strippedSig === sourcePtr;
 	const hasPipe = sig.includes("|");
 	const escapedPtr = sourcePtr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -116,11 +272,12 @@ export function sliceDerefView(opts: {
 	readonly maxBytes?: number;
 }): string {
 	const cap =
-		opts.maxBytes !== undefined &&
-		Number.isFinite(opts.maxBytes) &&
-		opts.maxBytes > 0
-			? Math.trunc(opts.maxBytes)
-			: B_DEREF;
+		opts.maxBytes === undefined || !Number.isFinite(opts.maxBytes)
+			? B_DEREF
+			: Math.trunc(opts.maxBytes);
+	if (cap <= 0) {
+		return "";
+	}
 	const banner = opts.isTransformed
 		? `\n...[deref_transformed_preview ${opts.rawBytes}B > ${cap}B: transformed command output (not raw file offsets) — narrow filter on ${opts.sourcePtr}]...\n`
 		: `\n...[deref_raw_slice ${opts.rawBytes}B > ${cap}B: read specific byte/line ranges from ${opts.sourcePtr}]...\n`;
@@ -399,7 +556,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 
 	const sepBytes = Buffer.byteLength(SLICE_SEP, "utf8");
 	const fitted =
-		fitCtxPtrHeader(record, Math.max(256, budgetBytes - sepBytes - 128)) ??
+		fitCtxPtrHeader(record, Math.max(0, budgetBytes - sepBytes - 128)) ??
 		fitCtxPtrHeader(record, budgetBytes);
 	if (!fitted) {
 		removeSpillFile(writtenHostPath);
@@ -531,14 +688,12 @@ export function admitMixedToolBlocks(
 	}
 
 	const runs: TextRun[] = [];
-	let totalTextBytes = 0;
 	let i = 0;
 	while (i < input.blocks.length) {
 		const b = input.blocks[i];
 		if (b?.type === "text" && typeof b.text === "string") {
 			if (isImageAdjacentShortCaption(input.blocks, i)) {
 				const rawBytes = Buffer.byteLength(b.text, "utf8");
-				totalTextBytes += rawBytes;
 				runs.push({
 					startIdx: i,
 					endIdx: i,
@@ -553,7 +708,6 @@ export function admitMixedToolBlocks(
 			const startIdx = i;
 			const runBlocks: ToolContentBlockLike[] = [];
 			const parts: string[] = [];
-			let runBytes = 0;
 			while (i < input.blocks.length) {
 				const cur = input.blocks[i];
 				if (cur?.type !== "text" || typeof cur.text !== "string") break;
@@ -562,11 +716,9 @@ export function admitMixedToolBlocks(
 				}
 				runBlocks.push(cur);
 				parts.push(cur.text);
-				runBytes += Buffer.byteLength(cur.text, "utf8");
 				i += 1;
 			}
 			const joinedText = parts.join("\n");
-			totalTextBytes += runBytes;
 			runs.push({
 				startIdx,
 				endIdx: i - 1,
@@ -580,13 +732,21 @@ export function admitMixedToolBlocks(
 		}
 	}
 
+	const allTextParts: string[] = [];
+	for (const b of input.blocks) {
+		if (b?.type === "text" && typeof b.text === "string") {
+			allTextParts.push(b.text);
+		}
+	}
+	const joinedTextBytes = measureTextView(allTextParts);
+
 	const derefInfo = extractSpillDerefInfo(
 		input.cmdSig,
 		input.displayDir,
 		input.spillDir,
 	);
 	if (derefInfo) {
-		if (runs.length === 0 || totalTextBytes <= B_DEREF) {
+		if (runs.length === 0 || joinedTextBytes <= B_DEREF) {
 			return {
 				spilled: false,
 				modified: false,
@@ -597,28 +757,40 @@ export function admitMixedToolBlocks(
 				kv_reprefill_tok: 0,
 			};
 		}
-		// Slice oversized text runs proportionally in-place without writing new spill files.
+		// Slice oversized text runs fairly accounting for all joined `\n` separators.
 		const replacementByRun = new Map<number, string>();
-		let remaining = B_DEREF;
-		const ordered = runs
-			.map((run, idx) => ({ run, idx }))
-			.sort((a, b) => a.run.rawBytes - b.run.rawBytes);
-		for (let k = 0; k < ordered.length; k += 1) {
-			const item = ordered[k];
-			if (!item) continue;
-			const share = Math.floor(remaining / (ordered.length - k));
-			if (item.run.rawBytes <= share) {
-				remaining -= item.run.rawBytes;
-			} else {
+		const alloc = allocateRuns({
+			sizes: runs.map((r) => r.rawBytes),
+			budgetBytes: B_DEREF,
+			separatorCount: Math.max(0, runs.length - 1),
+		});
+		if (!alloc.feasible) {
+			// Even empty strings with separators exceed B_DEREF: fail closed with original blocks.
+			return {
+				spilled: false,
+				modified: false,
+				bypassed: false,
+				spillFailed: true,
+				spillError: "separator overhead exceeds deref budget",
+				blocks: input.blocks.map((b) => ({ ...b })),
+				writtenHostPaths: [],
+				budgetBytes: B_DEREF,
+				kv_reprefill_tok: 0,
+			};
+		}
+		for (let rIdx = 0; rIdx < runs.length; rIdx += 1) {
+			const run = runs[rIdx];
+			const share = alloc.shares[rIdx] ?? 0;
+			if (!run) continue;
+			if (run.rawBytes > share) {
 				const sliced = sliceDerefView({
-					rawText: item.run.joinedText,
-					rawBytes: item.run.rawBytes,
+					rawText: run.joinedText,
+					rawBytes: run.rawBytes,
 					sourcePtr: derefInfo.sourcePtr,
 					isTransformed: derefInfo.isTransformed,
-					maxBytes: Math.max(0, share),
+					maxBytes: share,
 				});
-				replacementByRun.set(item.idx, sliced);
-				remaining -= Buffer.byteLength(sliced, "utf8");
+				replacementByRun.set(rIdx, sliced);
 			}
 		}
 		const runByStart = new Map<number, { rIdx: number; run: TextRun }>();
@@ -657,7 +829,7 @@ export function admitMixedToolBlocks(
 		};
 	}
 
-	if (runs.length === 0 || totalTextBytes <= B_MIN) {
+	if (runs.length === 0 || joinedTextBytes <= B_MIN) {
 		return {
 			spilled: false,
 			modified: false,
@@ -680,7 +852,7 @@ export function admitMixedToolBlocks(
 		effectiveEntropy,
 	);
 
-	if (totalTextBytes <= totalBudgetBytes) {
+	if (joinedTextBytes <= totalBudgetBytes) {
 		return {
 			spilled: false,
 			modified: false,
@@ -731,7 +903,7 @@ export function admitMixedToolBlocks(
 	const minBareHeaderBytes =
 		Buffer.byteLength(JSON.stringify(probeMinRecord), "utf8") + 16;
 	const minPrimarySpillBytes = Math.max(
-		512,
+		256,
 		minBareHeaderBytes + sepBytes + 32,
 	);
 	const minReserveForSpilled = (spilledCount: number): number =>
@@ -741,6 +913,7 @@ export function admitMixedToolBlocks(
 
 	let remainingBudget = totalBudgetBytes;
 	const keepVerbatim = new Set<number>();
+	let keptBlockCount = 0;
 
 	const captionIndices = runs
 		.map((_, idx) => idx)
@@ -750,8 +923,18 @@ export function admitMixedToolBlocks(
 		const run = runs[rIdx];
 		if (!run) continue;
 		const spilledAfter = runs.length - keepVerbatim.size - 1;
-		if (remainingBudget - run.rawBytes >= minReserveForSpilled(spilledAfter)) {
+		const sepsAfter = Math.max(
+			0,
+			keptBlockCount + run.blocks.length + spilledAfter - 1,
+		);
+		if (
+			totalBudgetBytes -
+				(totalBudgetBytes - remainingBudget + run.rawBytes) -
+				sepsAfter >=
+			minReserveForSpilled(spilledAfter)
+		) {
 			keepVerbatim.add(rIdx);
+			keptBlockCount += run.blocks.length;
 			remainingBudget -= run.rawBytes;
 		}
 	}
@@ -764,13 +947,21 @@ export function admitMixedToolBlocks(
 	for (const rIdx of otherIndices) {
 		const run = runs[rIdx];
 		if (!run) continue;
-		const share = Math.floor(remainingBudget / Math.max(1, remainingCount));
 		const spilledAfter = runs.length - keepVerbatim.size - 1;
+		const sepsAfter = Math.max(
+			0,
+			keptBlockCount + run.blocks.length + spilledAfter - 1,
+		);
+		const share = Math.floor(
+			Math.max(0, remainingBudget - sepsAfter) / Math.max(1, remainingCount),
+		);
 		if (
 			run.rawBytes <= share &&
-			remainingBudget - run.rawBytes >= minReserveForSpilled(spilledAfter)
+			remainingBudget - run.rawBytes - sepsAfter >=
+				minReserveForSpilled(spilledAfter)
 		) {
 			keepVerbatim.add(rIdx);
+			keptBlockCount += run.blocks.length;
 			remainingBudget -= run.rawBytes;
 			remainingCount -= 1;
 		} else {
@@ -817,6 +1008,8 @@ export function admitMixedToolBlocks(
 		}
 		if (victimIdx === undefined) return false;
 		keepVerbatim.delete(victimIdx);
+		const victimRun = runs[victimIdx];
+		keptBlockCount -= victimRun ? victimRun.blocks.length : 0;
 		remainingBudget += Math.max(0, victimBytes);
 		return true;
 	};
@@ -841,9 +1034,16 @@ export function admitMixedToolBlocks(
 		let headerFitFailed = false;
 		let headerFitErr = "ctx_ptr header exceeds combined mixed budget";
 
-		const perRunShare = Math.floor(remainingBudget / spillRunIndices.length);
-		if (spillRunIndices.length === 1 || perRunShare >= minPrimarySpillBytes) {
-			const remainder = remainingBudget - perRunShare * spillRunIndices.length;
+		// Deduct exact join separators across all kept text blocks + spilled run slots.
+		const outputTextSlots = keptBlockCount + spillRunIndices.length;
+		const sepOverhead = Math.max(0, outputTextSlots - 1);
+		const netSpillBudget = remainingBudget - sepOverhead;
+		const perRunShare = Math.floor(netSpillBudget / spillRunIndices.length);
+		if (
+			netSpillBudget > 0 &&
+			(spillRunIndices.length === 1 || perRunShare >= minPrimarySpillBytes)
+		) {
+			const remainder = netSpillBudget - perRunShare * spillRunIndices.length;
 			for (let k = 0; k < spillRunIndices.length; k += 1) {
 				const rIdx = spillRunIndices[k];
 				if (rIdx === undefined) continue;
@@ -883,7 +1083,7 @@ export function admitMixedToolBlocks(
 				const fitted =
 					fitCtxPtrHeader(
 						built.record,
-						Math.max(256, runBudget - sepBytes - 128),
+						Math.max(0, runBudget - sepBytes - 128),
 					) ?? fitCtxPtrHeader(built.record, runBudget);
 				if (!fitted) {
 					headerFitFailed = true;
@@ -906,18 +1106,20 @@ export function admitMixedToolBlocks(
 			}
 		} else {
 			const secondaryCount = spillRunIndices.length - 1;
-			const primaryBudget = remainingBudget - secondaryCount * stubBytes;
+			const primaryBudget = netSpillBudget - secondaryCount * stubBytes;
 			const primaryRunIdx = spillRunIndices[0];
 			if (primaryRunIdx === undefined || primaryBudget <= 0) {
 				headerFitFailed = true;
 				headerFitErr = "insufficient budget for combined mixed spill";
 			} else {
-				const combinedSpilled = spillRunIndices
-					.map(
-						(rIdx) =>
-							`---block-run:${rIdx}---\n${runs[rIdx]?.joinedText ?? ""}`,
-					)
-					.join("\n");
+				const frameIndex = spillRunIndices.map((rIdx) => ({
+					idx: rIdx,
+					len: Buffer.byteLength(runs[rIdx]?.joinedText ?? "", "utf8"),
+				}));
+				const frameHeader = `${JSON.stringify({ v: 1, runs: frameIndex })}\n`;
+				const combinedSpilled = `${frameHeader}${spillRunIndices
+					.map((rIdx) => runs[rIdx]?.joinedText ?? "")
+					.join("")}`;
 				const combinedSpilledBuf = Buffer.from(combinedSpilled, "utf8");
 				const anchors = collectOutputAnchors(
 					combinedSpilled,
@@ -952,7 +1154,7 @@ export function admitMixedToolBlocks(
 				const fitted =
 					fitCtxPtrHeader(
 						built.record,
-						Math.max(256, primaryBudget - sepBytes - 128),
+						Math.max(0, primaryBudget - sepBytes - 128),
 					) ?? fitCtxPtrHeader(built.record, primaryBudget);
 				if (!fitted) {
 					headerFitFailed = true;
@@ -980,7 +1182,24 @@ export function admitMixedToolBlocks(
 		}
 
 		if (!headerFitFailed) {
-			break;
+			const candidateParts: string[] = [];
+			for (let rIdx = 0; rIdx < runs.length; rIdx += 1) {
+				const replaced = replacementByRun.get(rIdx);
+				if (replaced !== undefined) {
+					candidateParts.push(replaced);
+				} else {
+					const run = runs[rIdx];
+					if (run) {
+						for (const orig of run.blocks) {
+							if (typeof orig.text === "string") candidateParts.push(orig.text);
+						}
+					}
+				}
+			}
+			if (measureTextView(candidateParts) <= totalBudgetBytes) {
+				break;
+			}
+			headerFitErr = "final joined text view exceeds budgetBytes";
 		}
 		resetAttempt();
 		if (!demoteLargestKeptRun()) {

@@ -74,7 +74,9 @@ describe("standalone ctx_snr_plugin manifest, live model_select, and hook isolat
 		expect(pkg.name).toBe("pi-adafastfailcpt");
 		expect(pkg.private).not.toBe(true);
 		expect(pkg.keywords).toContain("pi-package");
-		expect(pkg.peerDependencies?.["@earendil-works/pi-coding-agent"]).toBe("*");
+		expect(pkg.peerDependencies?.["@earendil-works/pi-coding-agent"]).toBe(
+			">=1.10.0",
+		);
 		expect(pkg.pi?.extensions?.length).toBe(2);
 		for (const rel of pkg.pi?.extensions ?? []) {
 			expect(

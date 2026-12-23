@@ -1,0 +1,2 @@
+{"tier":"fv","case":"process","samples":20,"metrics":{"process_sha256":"138dfa6432e3f1de74d615f114b4c98a8f2272737772ad610a0eb9534af58c18","lemmas_unsat":2,"ts_domain_cases":16}}
+{"qa_ok":true,"tier":"fv","case":"process","ts":"20261223T150948Z","head":"d98ca6f7cb65ce4fb800cd5a550cd7f69853446a","samples":20,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"process_sha256":"138dfa6432e3f1de74d615f114b4c98a8f2272737772ad610a0eb9534af58c18","lemmas_unsat":2,"ts_domain_cases":16}}

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MANIFEST="${QA_MANIFEST:-$ROOT/qa/manifest.json}"
+SCRATCH_BASE="${TMPDIR:-$HOME/.cache/agy-tmp}"
+mkdir -p "$SCRATCH_BASE"
+export TMPDIR="$SCRATCH_BASE"
+
+tier="${1:-}"
+case_name="${2:-}"
+
+sanitize() {
+	local home_esc="${HOME:-}"
+	if [[ -n "$home_esc" ]]; then
+		sed \
+			-e "s|$home_esc|<HOME>|g" \
+			-e 's/\(Bearer[[:space:]]\+\)[A-Za-z0-9._~+/=-]\{8,\}/\1<REDACTED>/gi' \
+			-e 's/\(\(api_key\|token\|password\|secret\)[[:space:]]*[:=][[:space:]]*\)[^[:space:]",;]\{4,\}/\1<REDACTED>/gi'
+	else
+		sed \
+			-e 's/\(Bearer[[:space:]]\+\)[A-Za-z0-9._~+/=-]\{8,\}/\1<REDACTED>/gi' \
+			-e 's/\(\(api_key\|token\|password\|secret\)[[:space:]]*[:=][[:space:]]*\)[^[:space:]",;]\{4,\}/\1<REDACTED>/gi'
+	fi
+}
+
+die() {
+	printf '%s\n' "$1" | sanitize >&2
+	exit "${2:-2}"
+}
+
+if [[ -z "$tier" || -z "$case_name" ]]; then
+	die "ERROR: usage: bash qa/run <fv|live> <case>" 2
+fi
+
+if [[ "$tier" != "fv" && "$tier" != "live" ]]; then
+	die "ERROR: invalid tier '$tier' (expected fv|live)" 2
+fi
+
+if [[ ! -f "$MANIFEST" ]]; then
+	die "ERROR: missing manifest: $MANIFEST" 2
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+	echo "ERROR: required tool 'node' not found in PATH" >&2
+	exit 3
+fi
+
+# Validate manifest, required tools, baseline commit, and tier/case membership.
+node - "$MANIFEST" "$tier" "$case_name" "$ROOT" <<'EOF'
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const [manifestPath, tier, caseName, root] = process.argv.slice(2);
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+if (!manifest?.cases?.[tier] || !Array.isArray(manifest.cases[tier])) {
+	console.error(`ERROR: manifest missing cases for tier '${tier}'`);
+	process.exit(2);
+}
+if (!manifest.cases[tier].includes(caseName)) {
+	console.error(`ERROR: unknown case '${caseName}' for tier '${tier}'`);
+	process.exit(2);
+}
+const tools = manifest.requiredTools ?? [];
+if (tools.length === 0) {
+	console.error("ERROR: manifest requiredTools is empty");
+	process.exit(2);
+}
+for (const tool of tools) {
+	try {
+		execFileSync("which", [tool], { stdio: "ignore" });
+	} catch {
+		console.error(`ERROR: required tool missing: ${tool}`);
+		process.exit(3);
+	}
+}
+const expectedCommit = process.env.QA_EXPECT_COMMIT || manifest.baselineCommit;
+if (!/^[0-9a-f]{40}$/.test(expectedCommit)) {
+	console.error(`ERROR: invalid baseline commit hash: ${expectedCommit}`);
+	process.exit(4);
+}
+try {
+	const actual = execFileSync("git", ["-C", root, "rev-parse", "--verify", `${expectedCommit}^{commit}`], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+	if (actual !== expectedCommit) {
+		console.error(`ERROR: baseline commit mismatch: ${actual} !== ${expectedCommit}`);
+		process.exit(4);
+	}
+} catch {
+	console.error(`ERROR: baseline commit not found in git: ${expectedCommit}`);
+	process.exit(4);
+}
+if (process.env.QA_FORCE_SKIP === "1") {
+	console.error("ERROR: mandatory check was skipped (QA_FORCE_SKIP=1)");
+	process.exit(5);
+}
+if (process.env.QA_FORCE_EMPTY_SAMPLES === "1") {
+	console.error("ERROR: empty sample count detected (QA_FORCE_EMPTY_SAMPLES=1)");
+	process.exit(6);
+}
+if (process.env.QA_FORCE_MISSING_ARTIFACT === "1") {
+	console.error("ERROR: required artifact missing (QA_FORCE_MISSING_ARTIFACT=1)");
+	process.exit(7);
+}
+if (!manifest.rootExports || manifest.rootExports.length !== 93) {
+	console.error(`ERROR: manifest rootExports count invalid: ${manifest.rootExports?.length}`);
+	process.exit(8);
+}
+EOF
+
+work_dir="$(mktemp -d "$SCRATCH_BASE/ada-qa-XXXXXX")"
+cleanup() {
+	rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+artifact_path="$work_dir/result.json"
+export QA_ROOT="$ROOT"
+export QA_MANIFEST_PATH="$MANIFEST"
+export QA_WORK_DIR="$work_dir"
+export QA_RESULT_JSON="$artifact_path"
+
+# Collect tool versions header.
+node_ver="$(node --version 2>/dev/null || echo unknown)"
+bun_ver="$(bun --version 2>/dev/null || echo unknown)"
+z3_ver="$(z3 --version 2>/dev/null | head -n1 || echo unknown)"
+typst_ver="$(typst --version 2>/dev/null || echo unknown)"
+head_sha="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+ts_utc="$(date -u +%Y%m%dT%H%M%SZ)"
+
+if [[ "$tier" == "fv" ]]; then
+	runner="$ROOT/qa/fv/run.mjs"
+else
+	runner="$ROOT/qa/live/run.mjs"
+fi
+
+if [[ ! -f "$runner" ]]; then
+	echo "ERROR: runner missing: $runner" >&2
+	exit 2
+fi
+
+log_file="$work_dir/run.log"
+set +e
+node "$runner" "$case_name" >"$log_file" 2>&1
+rc=$?
+set -e
+
+sanitize <"$log_file"
+
+if [[ $rc -ne 0 ]]; then
+	echo "QA_STATUS=fail tier=$tier case=$case_name exit=$rc ts=$ts_utc" >&2
+	exit "$rc"
+fi
+
+if [[ ! -s "$artifact_path" ]]; then
+	echo "ERROR: missing or empty result artifact at $artifact_path" >&2
+	exit 7
+fi
+
+# Verify non-empty sample count and pass status inside artifact.
+node - "$artifact_path" "$tier" "$case_name" "$head_sha" "$ts_utc" "$node_ver" "$bun_ver" "$z3_ver" "$typst_ver" <<'EOF'
+import fs from "node:fs";
+const [artPath, tier, caseName, headSha, tsUtc, nodeVer, bunVer, z3Ver, typstVer] = process.argv.slice(2);
+const art = JSON.parse(fs.readFileSync(artPath, "utf8"));
+if (art.ok !== true) {
+	console.error(`ERROR: artifact reports failure: ${JSON.stringify(art)}`);
+	process.exit(1);
+}
+if (typeof art.samples !== "number" || !Number.isFinite(art.samples) || art.samples <= 0) {
+	console.error(`ERROR: invalid or empty sample count: ${art.samples}`);
+	process.exit(6);
+}
+if (art.tier !== tier || art.case !== caseName) {
+	console.error(`ERROR: artifact tier/case mismatch: got ${art.tier}/${art.case}, expected ${tier}/${caseName}`);
+	process.exit(1);
+}
+console.log(JSON.stringify({
+	qa_ok: true,
+	tier,
+	case: caseName,
+	ts: tsUtc,
+	head: headSha,
+	samples: art.samples,
+	tools: { node: nodeVer, bun: bunVer, z3: z3Ver, typst: typstVer },
+	metrics: art.metrics ?? {},
+}));
+EOF

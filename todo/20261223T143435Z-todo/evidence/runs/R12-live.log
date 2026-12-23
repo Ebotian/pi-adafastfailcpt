@@ -1,0 +1,2 @@
+{"tier":"live","case":"ring","samples":5,"metrics":{"ring_sum":6400,"ring_actual":6400,"prediction_pure":true}}
+{"qa_ok":true,"tier":"live","case":"ring","ts":"20261223T150808Z","head":"d98ca6f7cb65ce4fb800cd5a550cd7f69853446a","samples":5,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"ring_sum":6400,"ring_actual":6400,"prediction_pure":true}}

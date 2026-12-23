@@ -3,360 +3,309 @@
 // Module deps: mod.spill, mod.hazard ONLY (NO import from mod.config or mod.entropy!).
 
 import { randomBytes } from "node:crypto";
-import { deflateSync } from "node:zlib";
+import {
+	computeEffectiveEntropy,
+	computeGzRatio,
+	computeUniqLineRatio,
+	sliceUtf8HeadTail,
+} from "../core/entropy.ts";
 import {
 	atomicSpillBytes,
 	buildCtxPtrRecord,
 	CTX_PTR_MARKER,
 	type CtxPtrRecord,
+	enforceSessionQuota,
 	fitCtxPtrHeader,
 	getDefaultSpillDir,
 	readSpillTextIfReadable,
 	readTailTextIfReadable,
 	removeSpillFile,
 	resolveSpillPaths,
+	verifyExistingSpillReadable,
 } from "../core/spill.ts";
 import {
-	classifyCommandFamily,
-	createHazardStreamState,
-	evaluateSurvivalState,
+	type AdmitMixedToolInput,
+	type AdmitMixedToolOutput,
+	type AdmitToolInput,
+	type AdmitToolOutput,
+	admitMixedToolBlocks,
+	admitToolOutput,
+	allocateRuns,
+	assembleSpillView,
+	B_0,
+	B_CAP,
+	B_DEREF,
+	B_MIN,
+	buildInlineDigest,
+	type CtxPolicy,
+	clampUnit,
+	collectOutputAnchors,
+	computeAdmitBudget,
+	deriveCtxPolicy,
+	deriveFailFastPolicy,
+	extractGenericAnchors,
 	type FailFastPolicy,
+	foldLowEntropyText,
 	type HardCaps,
+	isSpillDerefCommand,
+	type ModelCompatMetadata,
+	type ModelCostMetadata,
+	type ModelMetadataLike,
+	measureTextView,
+	type RuntimeConfig,
+	type RuntimeConfigInput,
+	resolveRuntimeConfig,
+	type SpillPaths,
+	type SpillStatus,
+	sanitizeToken,
+	shouldBypassNested,
+	sigmoid,
+	sliceDerefView,
+	type ToolContentBlockLike,
+	W_REF,
+} from "./admission.ts";
+import {
+	type BashOperationsLike,
+	type CommandFamilyProfile,
+	classifyCommandFamily,
+	computePhiSuspicion,
+	computeWallHazard,
+	createHazardStreamState,
+	DEFAULT_WATCHDOG_TICK_MS,
+	evaluateSurvivalState,
+	formatTimeoutReceipt,
 	type HazardStreamState,
+	type LivenessEvent,
 	type LivenessPhase,
+	MAX_COMMAND_FAMILIES,
+	MAX_WATCHDOG_CAPTURE_BYTES,
+	PROGRAM_TIMEOUT_TAIL_BYTES,
+	type ProgramTimeoutReceipt,
+	RING_CAPACITY,
 	recordChunkInterval,
 	type SurvivalEvaluation,
+	stepWatchdogTick,
 	type TerminationReason,
 	updateFamilyQuantile,
-} from "../estimators/hazard.ts";
+	type WatchdogWrapOptions,
+	wrapBashOperations,
+} from "./process.ts";
 
-export type { FailFastPolicy, HardCaps, LivenessPhase, SurvivalEvaluation };
+export {
+	type AdmitMixedToolInput,
+	type AdmitMixedToolOutput,
+	type AdmitToolInput,
+	type AdmitToolOutput,
+	admitMixedToolBlocks,
+	admitToolOutput,
+	assembleSpillView,
+	atomicSpillBytes,
+	B_0,
+	B_CAP,
+	B_DEREF,
+	B_MIN,
+	type BashOperationsLike,
+	buildCtxPtrRecord,
+	buildInlineDigest,
+	type CommandFamilyProfile,
+	CTX_PTR_MARKER,
+	type CtxPolicy,
+	type CtxPtrRecord,
+	clampUnit,
+	classifyCommandFamily,
+	collectOutputAnchors,
+	computeAdmitBudget,
+	computeEffectiveEntropy,
+	computeGzRatio,
+	computePhiSuspicion,
+	computeUniqLineRatio,
+	computeWallHazard,
+	createHazardStreamState,
+	DEFAULT_WATCHDOG_TICK_MS,
+	deriveCtxPolicy,
+	deriveFailFastPolicy,
+	evaluateSurvivalState,
+	extractGenericAnchors,
+	type FailFastPolicy,
+	fitCtxPtrHeader,
+	foldLowEntropyText,
+	formatTimeoutReceipt,
+	getDefaultSpillDir,
+	type HardCaps,
+	type HazardStreamState,
+	isSpillDerefCommand,
+	type LivenessEvent,
+	type LivenessPhase,
+	MAX_COMMAND_FAMILIES,
+	MAX_WATCHDOG_CAPTURE_BYTES,
+	type ModelCompatMetadata,
+	type ModelCostMetadata,
+	type ModelMetadataLike,
+	PROGRAM_TIMEOUT_TAIL_BYTES,
+	type ProgramTimeoutReceipt,
+	RING_CAPACITY,
+	type RuntimeConfig,
+	type RuntimeConfigInput,
+	readSpillTextIfReadable,
+	readTailTextIfReadable,
+	recordChunkInterval,
+	removeSpillFile,
+	resolveRuntimeConfig,
+	resolveSpillPaths,
+	type SpillPaths,
+	type SpillStatus,
+	type SurvivalEvaluation,
+	sanitizeToken,
+	shouldBypassNested,
+	sigmoid,
+	sliceDerefView,
+	sliceUtf8HeadTail,
+	stepWatchdogTick,
+	type TerminationReason,
+	type ToolContentBlockLike,
+	updateFamilyQuantile,
+	verifyExistingSpillReadable,
+	W_REF,
+	type WatchdogWrapOptions,
+	wrapBashOperations,
+};
 
-export const PROGRAM_TIMEOUT_TAIL_BYTES = 2_048;
-export const MAX_WATCHDOG_CAPTURE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_CODEMODE_TIMEOUT_MS = 90_000;
-export const DEFAULT_WATCHDOG_TICK_MS = 250;
 export const MAX_CODEMODE_SUMMARY_BYTES = 16_384;
-
-export interface BashOperationsLike {
-	readonly exec: (
-		command: string,
-		cwd: string,
-		options: {
-			readonly onData: (data: Buffer) => void;
-			readonly signal?: AbortSignal;
-			readonly timeout?: number;
-			readonly env?: NodeJS.ProcessEnv;
-		},
-	) => Promise<{
-		readonly exitCode: number | null;
-	}>;
-}
-
-export interface ProgramTimeoutReceipt {
-	readonly domain: "program";
-	readonly timed_out: true;
-	readonly exit_code: 124;
-	readonly reason: TerminationReason;
-	readonly elapsed_ms: number;
-	readonly tail: string;
-	readonly ptr: string | null;
-	readonly output_truncated?: boolean;
-	readonly captured_bytes?: number;
-	readonly total_bytes?: number;
-	readonly truncated_head_bytes?: number;
-}
-
-export interface LivenessEvent {
-	readonly command: string;
-	readonly phase: LivenessPhase;
-	readonly previousPhase: LivenessPhase;
-	readonly reason: TerminationReason;
-	readonly liveness: number;
-	readonly phiIdle: number;
-	readonly hWall: number;
-	readonly tSilentMs: number;
-	readonly elapsedMs: number;
-	readonly family: string;
-}
-
-export interface WatchdogWrapOptions {
-	readonly strictness?: number;
-	readonly hardCaps?: HardCaps;
-	readonly spillDir?: string;
-	readonly displayDir?: string;
-	readonly sessionId?: string;
-	readonly getSessionId?: () => string | undefined;
-	readonly treatExitCode124AsTimeout?: boolean;
-	readonly flat?: boolean;
-	readonly getTurnIndex?: () => number;
-	readonly getConfig?: () => {
-		readonly strictness?: number;
-		readonly hardCaps?: HardCaps;
-		readonly spillDir?: string;
-		readonly displayDir?: string;
-		readonly sessionId?: string;
-	};
-	readonly tickIntervalMs?: number;
-	readonly tailMaxBytes?: number;
-	readonly maxCaptureBytes?: number;
-	readonly now?: () => number;
-	readonly familyQuantiles?: Map<string, number>;
-	readonly onLiveness?: (event: LivenessEvent | null) => void;
-	readonly policyOverride?: Partial<FailFastPolicy>;
-}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface RollingTailBuffer {
-	push: (chunk: Buffer) => void;
-	toBuffer: () => Buffer;
-	capturedBytes: () => number;
-	totalBytes: () => number;
-}
+const CODEMODE_OPTIONS_PREFIX = "// @options:";
+const MAX_CODEMODE_TIMEOUT_MS = 2_147_483_647;
+const SUPPORTED_CODEMODE_OPTION_KEYS = new Set([
+	"max_output_tokens",
+	"timeout_ms",
+]);
 
-function createRollingTailBuffer(maxBytes: number): RollingTailBuffer {
-	const cap = Math.max(0, Math.trunc(maxBytes));
-	const chunks: Buffer[] = [];
-	let storedBytes = 0;
-	let totalSeenBytes = 0;
-
+function parseScriptHeader(code: string):
+	| { readonly kind: "none"; readonly eol: string }
+	| { readonly kind: "invalid"; readonly error: string }
+	| {
+			readonly kind: "valid";
+			readonly options: Record<string, unknown>;
+			readonly timeoutMs: number | undefined;
+			readonly maxOutputTokens: number | undefined;
+			readonly rest: string;
+			readonly eol: string;
+	  } {
+	if (code.trim() === "") {
+		return { kind: "invalid", error: "empty source" };
+	}
+	const lines = code.split("\n");
+	const misplaced = lines.findIndex(
+		(line, index) =>
+			index > 0 && line.trimStart().startsWith(CODEMODE_OPTIONS_PREFIX),
+	);
+	if (misplaced !== -1) {
+		return {
+			kind: "invalid",
+			error: `misplaced @options on line ${misplaced + 1}`,
+		};
+	}
+	const eol = code.includes("\r\n") ? "\r\n" : "\n";
+	const newlineIdx = code.indexOf("\n");
+	const firstLine = (lines[0] ?? "").replace(/\r$/, "");
+	const trimmed = firstLine.trimStart();
+	if (!trimmed.startsWith(CODEMODE_OPTIONS_PREFIX)) {
+		return { kind: "none", eol };
+	}
+	const rest = newlineIdx === -1 ? "" : code.slice(newlineIdx);
+	if (rest.trim() === "") {
+		return { kind: "invalid", error: "@options must be followed by source" };
+	}
+	const directive = trimmed.slice(CODEMODE_OPTIONS_PREFIX.length).trim();
+	if (directive === "") {
+		return { kind: "invalid", error: "empty @options directive" };
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(directive);
+	} catch {
+		return { kind: "invalid", error: "invalid @options JSON" };
+	}
+	if (!isPlainRecord(parsed)) {
+		return { kind: "invalid", error: "@options must be a JSON object" };
+	}
+	for (const key of Object.keys(parsed)) {
+		if (!SUPPORTED_CODEMODE_OPTION_KEYS.has(key)) {
+			return { kind: "invalid", error: `unsupported @options key '${key}'` };
+		}
+	}
+	let maxOutputTokens: number | undefined;
+	if (parsed.max_output_tokens !== undefined) {
+		const v = parsed.max_output_tokens;
+		if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) {
+			return { kind: "invalid", error: "invalid max_output_tokens" };
+		}
+		maxOutputTokens = v;
+	}
+	let timeoutMs: number | undefined;
+	if (parsed.timeout_ms !== undefined) {
+		const v = parsed.timeout_ms;
+		if (
+			typeof v !== "number" ||
+			!Number.isSafeInteger(v) ||
+			v <= 0 ||
+			v > MAX_CODEMODE_TIMEOUT_MS
+		) {
+			return { kind: "invalid", error: "invalid timeout_ms" };
+		}
+		timeoutMs = v;
+	}
 	return {
-		push: (chunk: Buffer) => {
-			if (chunk.length === 0) return;
-			totalSeenBytes += chunk.length;
-			if (cap === 0) return;
-			if (chunk.length >= cap) {
-				chunks.length = 0;
-				chunks.push(Buffer.from(chunk.subarray(chunk.length - cap)));
-				storedBytes = cap;
-				return;
-			}
-			chunks.push(Buffer.from(chunk));
-			storedBytes += chunk.length;
-			while (storedBytes > cap && chunks.length > 0) {
-				const excess = storedBytes - cap;
-				const first = chunks[0];
-				if (!first) break;
-				if (first.length <= excess) {
-					chunks.shift();
-					storedBytes -= first.length;
-				} else {
-					chunks[0] = first.subarray(excess);
-					storedBytes -= excess;
-				}
-			}
-		},
-		toBuffer: () =>
-			chunks.length === 0
-				? Buffer.alloc(0)
-				: Buffer.concat(chunks, storedBytes),
-		capturedBytes: () => storedBytes,
-		totalBytes: () => totalSeenBytes,
+		kind: "valid",
+		options: parsed,
+		timeoutMs,
+		maxOutputTokens,
+		rest,
+		eol,
 	};
 }
 
-function sliceUtf8Tail(raw: Buffer, maxBytes: number): string {
-	if (maxBytes <= 0 || raw.length === 0) return "";
-	let start = raw.length <= maxBytes ? 0 : raw.length - maxBytes;
-	while (start < raw.length && ((raw[start] ?? 0) & 0xc0) === 0x80) {
-		start += 1;
-	}
-	const decoded = raw.subarray(start).toString("utf8");
-	if (Buffer.byteLength(decoded, "utf8") <= maxBytes) {
-		return decoded;
-	}
-	// Invalid UTF-8 bytes can expand to 3-byte U+FFFD replacement chars; trim from left.
-	const codepoints = Array.from(decoded);
-	let byteLen = 0;
-	let keepFrom = codepoints.length;
-	for (let i = codepoints.length - 1; i >= 0; i -= 1) {
-		const cp = codepoints[i] ?? "";
-		const cpBytes = Buffer.byteLength(cp, "utf8");
-		if (byteLen + cpBytes > maxBytes) break;
-		byteLen += cpBytes;
-		keepFrom = i;
-	}
-	return codepoints.slice(keepFrom).join("");
-}
-
 export function extractCodemodeTimeoutMs(code: string): number | undefined {
-	const newlineIdx = code.indexOf("\n");
-	const firstLine = newlineIdx === -1 ? code : code.slice(0, newlineIdx);
-	const optMatch = /^\s*\/\/\s*@options:\s*(\{.*\})\s*$/.exec(firstLine);
-	if (!optMatch?.[1]) return undefined;
-	try {
-		const parsed: unknown = JSON.parse(optMatch[1]);
-		if (!isPlainRecord(parsed)) return undefined;
-		const rawTimeout = parsed.timeout_ms;
-		if (
-			typeof rawTimeout === "number" &&
-			Number.isFinite(rawTimeout) &&
-			rawTimeout > 0
-		) {
-			return Math.trunc(rawTimeout);
-		}
-	} catch {
-		return undefined;
-	}
-	return undefined;
+	const parsed = parseScriptHeader(code);
+	return parsed.kind === "valid" ? parsed.timeoutMs : undefined;
 }
 
 export function patchCodemodeOptions(
 	code: string,
 	maxTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
 ): string {
-	const cap = Math.max(1, Math.trunc(maxTimeoutMs));
-	const newlineIdx = code.indexOf("\n");
-	const firstLine = newlineIdx === -1 ? code : code.slice(0, newlineIdx);
-	const rest = newlineIdx === -1 ? "" : code.slice(newlineIdx + 1);
-	const hasOptPrefix = /^\s*\/\/\s*@options:/.test(firstLine);
-	const optMatch = /^\s*\/\/\s*@options:\s*(\{.*\})\s*$/.exec(firstLine);
-
-	if (hasOptPrefix && !optMatch) {
+	if (
+		typeof maxTimeoutMs !== "number" ||
+		!Number.isSafeInteger(maxTimeoutMs) ||
+		maxTimeoutMs < 1 ||
+		maxTimeoutMs > MAX_CODEMODE_TIMEOUT_MS
+	) {
+		throw new RangeError(
+			`maxCodemodeMs must be an integer in [1, ${MAX_CODEMODE_TIMEOUT_MS}]`,
+		);
+	}
+	const parsed = parseScriptHeader(code);
+	if (parsed.kind === "invalid") {
 		return code;
 	}
-
-	if (optMatch?.[1]) {
-		try {
-			const parsed: unknown = JSON.parse(optMatch[1]);
-			if (isPlainRecord(parsed)) {
-				const rawTimeout = parsed.timeout_ms;
-				const nextTimeout =
-					typeof rawTimeout === "number" &&
-					Number.isFinite(rawTimeout) &&
-					rawTimeout > 0
-						? Math.min(Math.trunc(rawTimeout), cap)
-						: cap;
-				const merged: Record<string, unknown> = {
-					...parsed,
-					timeout_ms: nextTimeout,
-				};
-				const header = `// @options: ${JSON.stringify(merged)}`;
-				return newlineIdx === -1 ? header : `${header}\n${rest}`;
-			}
-		} catch {
-			// Leave malformed @options line untouched so runtime reports it.
-			return code;
-		}
+	if (parsed.kind === "valid") {
+		const nextTimeout =
+			parsed.timeoutMs !== undefined
+				? Math.min(parsed.timeoutMs, maxTimeoutMs)
+				: maxTimeoutMs;
+		const merged: Record<string, unknown> = {
+			...parsed.options,
+			timeout_ms: nextTimeout,
+		};
+		const lineEnding =
+			code.includes("\r\n") && parsed.rest.startsWith("\n") ? "\r" : "";
+		return `// @options: ${JSON.stringify(merged)}${lineEnding}${parsed.rest}`;
 	}
-
-	const header = `// @options: ${JSON.stringify({ timeout_ms: cap })}`;
-	return code.length === 0 ? header : `${header}\n${code}`;
-}
-
-export function formatTimeoutReceipt(opts: {
-	readonly elapsedMs: number;
-	readonly rawOutput: Buffer;
-	readonly tailOutput?: Buffer;
-	readonly totalBytes?: number;
-	readonly capturedBytes?: number;
-	readonly reason?: TerminationReason;
-	readonly spillDir?: string;
-	readonly displayDir?: string;
-	readonly sessionId?: string;
-	readonly flat?: boolean;
-	readonly turnIndex?: number;
-	readonly callId?: string;
-	readonly tailMaxBytes?: number;
-}): ProgramTimeoutReceipt {
-	const tailMax = opts.tailMaxBytes ?? PROGRAM_TIMEOUT_TAIL_BYTES;
-	const tailSource = opts.tailOutput ?? opts.rawOutput;
-	const tail = sliceUtf8Tail(tailSource, tailMax);
-	const totalBytes = opts.totalBytes ?? opts.rawOutput.length;
-	const capturedBytes = opts.capturedBytes ?? opts.rawOutput.length;
-	const truncatedHeadBytes = Math.max(0, totalBytes - capturedBytes);
-	let ptr: string | null = null;
-
-	if (totalBytes > tailMax && opts.rawOutput.length > 0) {
-		const effectiveSpillDir = opts.spillDir?.trim() || getDefaultSpillDir();
-		const baseCallId = opts.callId ?? `bash_${Date.now()}`;
-		for (let attempt = 0; attempt < 4; attempt += 1) {
-			const suffix = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
-			const paths = resolveSpillPaths({
-				spillDir: effectiveSpillDir,
-				...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
-				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-				...(opts.flat !== undefined ? { flat: opts.flat } : {}),
-				uniqueSuffix: suffix,
-				turnIndex: opts.turnIndex ?? 0,
-				callId: baseCallId,
-			});
-			if (!paths.hostPath) break;
-			try {
-				atomicSpillBytes(paths.hostPath, opts.rawOutput, { exclusive: true });
-				ptr = paths.displayPtr;
-				break;
-			} catch (err) {
-				const code = (err as NodeJS.ErrnoException)?.code;
-				ptr = null;
-				if (code !== "EEXIST") {
-					break;
-				}
-			}
-		}
-	}
-
-	return {
-		domain: "program",
-		timed_out: true,
-		exit_code: 124,
-		reason: opts.reason ?? "hard_cap",
-		elapsed_ms: Math.max(0, Math.round(opts.elapsedMs)),
-		tail,
-		ptr,
-		output_truncated: truncatedHeadBytes > 0,
-		captured_bytes: capturedBytes,
-		total_bytes: totalBytes,
-		truncated_head_bytes: truncatedHeadBytes,
-	};
-}
-
-function truncateUtf8PrefixLocal(buf: Buffer, maxBytes: number): string {
-	if (maxBytes <= 0) return "";
-	if (buf.length <= maxBytes) return buf.toString("utf8");
-	let end = maxBytes;
-	while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
-		end -= 1;
-	}
-	return buf.subarray(0, end).toString("utf8");
-}
-
-function truncateUtf8SuffixLocal(buf: Buffer, maxBytes: number): string {
-	if (maxBytes <= 0) return "";
-	if (buf.length <= maxBytes) return buf.toString("utf8");
-	let start = buf.length - maxBytes;
-	while (start < buf.length && ((buf[start] ?? 0) & 0xc0) === 0x80) {
-		start += 1;
-	}
-	return buf.subarray(start).toString("utf8");
-}
-
-function sliceUtf8HeadTailLocal(
-	text: string,
-	maxBytes: number,
-	separator = "\n...\n",
-	headFraction = 0.55,
-): string {
-	if (maxBytes <= 0) return "";
-	const buf = Buffer.from(text, "utf8");
-	if (buf.length <= maxBytes) return text;
-	const sepBuf = Buffer.from(separator, "utf8");
-	if (sepBuf.length >= maxBytes) {
-		return truncateUtf8PrefixLocal(buf, maxBytes);
-	}
-	const avail = maxBytes - sepBuf.length;
-	const headBudget = Math.floor(avail * headFraction);
-	const tailBudget = avail - headBudget;
-	const head = truncateUtf8PrefixLocal(buf, headBudget);
-	const tail = truncateUtf8SuffixLocal(buf, tailBudget);
-	const combined = `${head}${separator}${tail}`;
-	if (Buffer.byteLength(combined, "utf8") <= maxBytes) {
-		return combined;
-	}
-	return truncateUtf8PrefixLocal(Buffer.from(combined, "utf8"), maxBytes);
+	return `// @options: ${JSON.stringify({ timeout_ms: maxTimeoutMs })}${parsed.eol}${code}`;
 }
 
 export function detectCodemodeTimeoutText(
@@ -364,11 +313,14 @@ export function detectCodemodeTimeoutText(
 	opts?: {
 		readonly spillDir?: string;
 		readonly displayDir?: string;
+		readonly sessionId?: string;
 		readonly fullOutputPath?: string;
 	},
 ): {
 	readonly timedOut: boolean;
 	readonly timeoutMs?: number;
+	readonly observedWallMs?: number;
+	readonly timeoutStage?: "queue" | "execution";
 	readonly fromSpill: boolean;
 } {
 	const extractMs = (text: string): number | undefined => {
@@ -380,6 +332,11 @@ export function detectCodemodeTimeoutText(
 		const n = Number(m[1]);
 		return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined;
 	};
+	const wallMatch = /Wall time (\d+(?:\.\d+)?) seconds/i.exec(combinedText);
+	const observedWallMs =
+		wallMatch?.[1] !== undefined
+			? Math.round(Number(wallMatch[1]) * 1000)
+			: undefined;
 
 	const classifyAuthoritativeError = (
 		text: string,
@@ -387,6 +344,7 @@ export function detectCodemodeTimeoutText(
 		readonly decided: boolean;
 		readonly timedOut: boolean;
 		readonly timeoutMs?: number;
+		readonly timeoutStage?: "queue" | "execution";
 	} => {
 		let lastCause: string | undefined;
 		const rx = /(?:^|\n)Script error:\n([^\n]+)/g;
@@ -400,9 +358,13 @@ export function detectCodemodeTimeoutText(
 		}
 		if (/^Script timed out(?::|\b)/i.test(lastCause)) {
 			const timeoutMs = extractMs(lastCause) ?? extractMs(text);
+			const timeoutStage = /waiting for a free codemode worker/i.test(lastCause)
+				? "queue"
+				: "execution";
 			return {
 				decided: true,
 				timedOut: true,
+				timeoutStage,
 				...(timeoutMs !== undefined ? { timeoutMs } : {}),
 			};
 		}
@@ -411,12 +373,20 @@ export function detectCodemodeTimeoutText(
 
 	const matchStandaloneTimeoutLine = (
 		text: string,
-	): { readonly matched: boolean; readonly timeoutMs?: number } => {
+	): {
+		readonly matched: boolean;
+		readonly timeoutMs?: number;
+		readonly timeoutStage?: "queue" | "execution";
+	} => {
 		const m = /(?:^|\n)(Script timed out(?::|\b)[^\n]*)/.exec(text);
 		if (!m?.[1]) return { matched: false };
 		const timeoutMs = extractMs(m[1]) ?? extractMs(text);
+		const timeoutStage = /waiting for a free codemode worker/i.test(m[1])
+			? "queue"
+			: "execution";
 		return {
 			matched: true,
+			timeoutStage,
 			...(timeoutMs !== undefined ? { timeoutMs } : {}),
 		};
 	};
@@ -433,6 +403,10 @@ export function detectCodemodeTimeoutText(
 					...(classified.timeoutMs !== undefined
 						? { timeoutMs: classified.timeoutMs }
 						: {}),
+					...(observedWallMs !== undefined ? { observedWallMs } : {}),
+					...(classified.timeoutStage
+						? { timeoutStage: classified.timeoutStage }
+						: {}),
 					fromSpill: classified.timedOut && !visibleInline,
 				};
 			}
@@ -442,6 +416,10 @@ export function detectCodemodeTimeoutText(
 					timedOut: true,
 					...(standalone.timeoutMs !== undefined
 						? { timeoutMs: standalone.timeoutMs }
+						: {}),
+					...(observedWallMs !== undefined ? { observedWallMs } : {}),
+					...(standalone.timeoutStage
+						? { timeoutStage: standalone.timeoutStage }
 						: {}),
 					fromSpill: !visibleInline,
 				};
@@ -466,6 +444,10 @@ export function detectCodemodeTimeoutText(
 							...(classified.timeoutMs !== undefined
 								? { timeoutMs: classified.timeoutMs }
 								: {}),
+							...(observedWallMs !== undefined ? { observedWallMs } : {}),
+							...(classified.timeoutStage
+								? { timeoutStage: classified.timeoutStage }
+								: {}),
 							fromSpill: classified.timedOut && !visibleInline,
 						};
 					}
@@ -475,6 +457,10 @@ export function detectCodemodeTimeoutText(
 							timedOut: true,
 							...(standalone.timeoutMs !== undefined
 								? { timeoutMs: standalone.timeoutMs }
+								: {}),
+							...(observedWallMs !== undefined ? { observedWallMs } : {}),
+							...(standalone.timeoutStage
+								? { timeoutStage: standalone.timeoutStage }
 								: {}),
 							fromSpill: !visibleInline,
 						};
@@ -493,6 +479,10 @@ export function detectCodemodeTimeoutText(
 			...(inlineClassified.timeoutMs !== undefined
 				? { timeoutMs: inlineClassified.timeoutMs }
 				: {}),
+			...(observedWallMs !== undefined ? { observedWallMs } : {}),
+			...(inlineClassified.timeoutStage
+				? { timeoutStage: inlineClassified.timeoutStage }
+				: {}),
 			fromSpill: false,
 		};
 	}
@@ -504,11 +494,19 @@ export function detectCodemodeTimeoutText(
 			...(inlineStandalone.timeoutMs !== undefined
 				? { timeoutMs: inlineStandalone.timeoutMs }
 				: {}),
+			...(observedWallMs !== undefined ? { observedWallMs } : {}),
+			...(inlineStandalone.timeoutStage
+				? { timeoutStage: inlineStandalone.timeoutStage }
+				: {}),
 			fromSpill: false,
 		};
 	}
 
-	return { timedOut: false, fromSpill: false };
+	return {
+		timedOut: false,
+		...(observedWallMs !== undefined ? { observedWallMs } : {}),
+		fromSpill: false,
+	};
 }
 
 export interface CodemodeSummaryOptions {
@@ -516,9 +514,12 @@ export interface CodemodeSummaryOptions {
 	readonly spillDir?: string;
 	readonly displayDir?: string;
 	readonly sessionId?: string;
+	readonly flat?: boolean;
 	readonly turnIndex?: number;
 	readonly callId?: string;
 	readonly includeTimeoutNote?: boolean;
+	readonly observedWallMs?: number;
+	readonly timeoutStage?: "queue" | "execution";
 }
 
 function buildCompactCallList(details: unknown): Array<{
@@ -552,48 +553,76 @@ function buildCompactCallList(details: unknown): Array<{
 			...(durationMs !== undefined ? { durationMs } : {}),
 		});
 	}
-	return completed.length > 0 ? completed : null;
+	return completed;
 }
 
 function measureInlineCodemodeSummary(
 	details: unknown,
-	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	scriptTimeoutMs?: number,
 	includeTimeoutNote?: boolean,
+	observedWallMs?: number,
+	timeoutStage?: "queue" | "execution",
 ): string | null {
 	const completed = buildCompactCallList(details);
-	if (!completed) return null;
-	const timeoutVal = Math.max(1, Math.trunc(scriptTimeoutMs));
+	if (completed === null) return null;
+	const timeoutVal =
+		scriptTimeoutMs !== undefined &&
+		Number.isFinite(scriptTimeoutMs) &&
+		scriptTimeoutMs > 0
+			? Math.trunc(scriptTimeoutMs)
+			: undefined;
 	return JSON.stringify({
 		domain: "program",
 		timed_out: true,
-		script_timeout_ms: timeoutVal,
+		...(timeoutVal !== undefined ? { script_timeout_ms: timeoutVal } : {}),
+		...(observedWallMs !== undefined
+			? { observed_wall_ms: observedWallMs }
+			: {}),
+		...(timeoutStage ? { timeout_stage: timeoutStage } : {}),
 		...(includeTimeoutNote ? { timeout_note: "Script timed out" } : {}),
+		total_calls: completed.length,
+		omitted_calls: 0,
 		completed_calls: completed,
 	});
 }
 
 function formatCodemodeSummaryInternal(
 	details: unknown,
-	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	scriptTimeoutMs?: number,
 	opts?: CodemodeSummaryOptions,
 ): {
 	readonly summary: string;
 	readonly writtenCallsHostPath: string | null;
 } | null {
 	const completed = buildCompactCallList(details);
-	if (!completed || !isPlainRecord(details) || !Array.isArray(details.calls)) {
+	if (
+		completed === null ||
+		!isPlainRecord(details) ||
+		!Array.isArray(details.calls)
+	) {
 		return null;
 	}
 
-	const timeoutVal = Math.max(1, Math.trunc(scriptTimeoutMs));
+	const timeoutVal =
+		scriptTimeoutMs !== undefined &&
+		Number.isFinite(scriptTimeoutMs) &&
+		scriptTimeoutMs > 0
+			? Math.trunc(scriptTimeoutMs)
+			: undefined;
 	const basePayload = {
 		domain: "program" as const,
 		timed_out: true as const,
-		script_timeout_ms: timeoutVal,
+		...(timeoutVal !== undefined ? { script_timeout_ms: timeoutVal } : {}),
+		...(opts?.observedWallMs !== undefined
+			? { observed_wall_ms: opts.observedWallMs }
+			: {}),
+		...(opts?.timeoutStage ? { timeout_stage: opts.timeoutStage } : {}),
 		...(opts?.includeTimeoutNote ? { timeout_note: "Script timed out" } : {}),
 	};
 	const fullJson = JSON.stringify({
 		...basePayload,
+		total_calls: completed.length,
+		omitted_calls: 0,
 		completed_calls: completed,
 	});
 	const maxBytes =
@@ -610,29 +639,57 @@ function formatCodemodeSummaryInternal(
 	let callsHostPath: string | null = null;
 	const effectiveSpillDir = opts?.spillDir?.trim() || getDefaultSpillDir();
 	const rawCallsBuf = Buffer.from(JSON.stringify(details.calls), "utf8");
-	const baseCallId = `${opts?.callId ?? `codemode_${Date.now()}`}_calls`;
-	for (let attempt = 0; attempt < 4; attempt += 1) {
-		const suffix = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
-		const paths = resolveSpillPaths({
-			spillDir: effectiveSpillDir,
-			...(opts?.displayDir ? { displayDir: opts.displayDir } : {}),
-			...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
-			uniqueSuffix: suffix,
-			turnIndex: opts?.turnIndex ?? 0,
-			callId: baseCallId,
-			ext: "json",
-		});
-		if (!paths.hostPath) break;
-		try {
-			atomicSpillBytes(paths.hostPath, rawCallsBuf, { exclusive: true });
-			callsPtr = paths.displayPtr;
-			callsHostPath = paths.hostPath;
-			break;
-		} catch (err) {
-			const code = (err as NodeJS.ErrnoException)?.code;
-			callsPtr = null;
-			callsHostPath = null;
-			if (code !== "EEXIST") break;
+	const quota = enforceSessionQuota({
+		spillDir: effectiveSpillDir,
+		...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+		...(opts?.flat !== undefined ? { flat: opts.flat } : {}),
+		bytes: rawCallsBuf.length,
+		action: "reserve",
+	});
+	if (quota.allowed) {
+		let committed = false;
+		const baseCallId = `${opts?.callId ?? `codemode_${Date.now()}`}_calls`;
+		for (let attempt = 0; attempt < 4; attempt += 1) {
+			const suffix = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
+			const paths = resolveSpillPaths({
+				spillDir: effectiveSpillDir,
+				...(opts?.displayDir ? { displayDir: opts.displayDir } : {}),
+				...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(opts?.flat !== undefined ? { flat: opts.flat } : {}),
+				uniqueSuffix: suffix,
+				turnIndex: opts?.turnIndex ?? 0,
+				callId: baseCallId,
+				ext: "json",
+			});
+			if (!paths.hostPath) break;
+			try {
+				atomicSpillBytes(paths.hostPath, rawCallsBuf, { exclusive: true });
+				callsPtr = paths.displayPtr;
+				callsHostPath = paths.hostPath;
+				committed = true;
+				enforceSessionQuota({
+					spillDir: effectiveSpillDir,
+					...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+					...(opts?.flat !== undefined ? { flat: opts.flat } : {}),
+					bytes: rawCallsBuf.length,
+					action: "commit",
+				});
+				break;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException)?.code;
+				callsPtr = null;
+				callsHostPath = null;
+				if (code !== "EEXIST") break;
+			}
+		}
+		if (!committed) {
+			enforceSessionQuota({
+				spillDir: effectiveSpillDir,
+				...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+				...(opts?.flat !== undefined ? { flat: opts.flat } : {}),
+				bytes: rawCallsBuf.length,
+				action: "release",
+			});
 		}
 	}
 
@@ -645,17 +702,22 @@ function formatCodemodeSummaryInternal(
 				: tailCount > 0
 					? [...completed.slice(0, headCount), ...completed.slice(-tailCount)]
 					: completed.slice(0, headCount);
+		const omitted = completed.length - subset.length;
 		return JSON.stringify({
 			...basePayload,
 			total_calls: completed.length,
-			omitted_calls: completed.length - subset.length,
-			...(ptrValue ? { calls_ptr: ptrValue } : {}),
+			omitted_calls: omitted,
+			...(ptrValue
+				? { calls_ptr: ptrValue }
+				: omitted > 0
+					? { calls_archived: false }
+					: {}),
 			completed_calls: subset,
 		});
 	};
 
 	const zeroWithPtr = buildBounded(0, callsPtr);
-	if (Buffer.byteLength(zeroWithPtr, "utf8") > maxBytes) {
+	if (!callsPtr || Buffer.byteLength(zeroWithPtr, "utf8") > maxBytes) {
 		if (callsHostPath) {
 			removeSpillFile(callsHostPath);
 			callsHostPath = null;
@@ -666,7 +728,16 @@ function formatCodemodeSummaryInternal(
 			JSON.stringify({
 				domain: "program",
 				timed_out: true,
-				script_timeout_ms: timeoutVal,
+				...(timeoutVal !== undefined ? { script_timeout_ms: timeoutVal } : {}),
+				total_calls: completed.length,
+				omitted_calls: completed.length,
+				calls_archived: false,
+				completed_calls: [],
+			}),
+			JSON.stringify({
+				domain: "program",
+				timed_out: true,
+				...(timeoutVal !== undefined ? { script_timeout_ms: timeoutVal } : {}),
 				total_calls: completed.length,
 				omitted_calls: completed.length,
 				completed_calls: [],
@@ -674,7 +745,7 @@ function formatCodemodeSummaryInternal(
 			JSON.stringify({
 				domain: "program",
 				timed_out: true,
-				script_timeout_ms: timeoutVal,
+				...(timeoutVal !== undefined ? { script_timeout_ms: timeoutVal } : {}),
 				completed_calls: [],
 			}),
 		];
@@ -704,7 +775,7 @@ function formatCodemodeSummaryInternal(
 
 export function formatCodemodeSummary(
 	details: unknown,
-	scriptTimeoutMs: number = DEFAULT_CODEMODE_TIMEOUT_MS,
+	scriptTimeoutMs?: number,
 	opts?: CodemodeSummaryOptions,
 ): string | null {
 	return (
@@ -733,6 +804,9 @@ function replaceTextBlocksPreservingOrder(
 			if (!placedBody) {
 				out.push({ type: "text", text: nextBody });
 				placedBody = true;
+			} else if (out.some((b) => b.type !== "text")) {
+				// Keep a trailing stub in place so text after an image never moves before it.
+				out.push({ type: "text", text: "[see ctx_ptr above]" });
 			}
 		} else {
 			out.push({ ...part });
@@ -750,34 +824,72 @@ export function fitContentAndCodemodeSummary(opts: {
 	readonly spillDir?: string;
 	readonly displayDir?: string;
 	readonly sessionId?: string;
+	readonly flat?: boolean;
 	readonly turnIndex?: number;
 	readonly callId?: string;
 	readonly cmdSig?: string;
 	readonly includeTimeoutNote?: boolean;
+	readonly observedWallMs?: number;
+	readonly timeoutStage?: "queue" | "execution";
 }): {
 	readonly content: readonly Record<string, unknown>[];
 	readonly summary: string;
 	readonly bodyText: string;
 } | null {
-	const windowCap = Math.max(256, Math.trunc(opts.windowBudgetBytes));
+	const windowCap = Math.max(0, Math.trunc(opts.windowBudgetBytes));
+	if (windowCap <= 0) return null;
+
+	// Avoid emitting duplicate summaries when hooks run multiple times.
+	const existingSummaryIdx = opts.content.findIndex(
+		(p) =>
+			p.type === "text" &&
+			typeof p.text === "string" &&
+			p.text.startsWith('{"domain":"program","timed_out":true'),
+	);
+	const baseContent =
+		existingSummaryIdx >= 0
+			? opts.content.filter((_, i) => i !== existingSummaryIdx)
+			: opts.content;
+	if (existingSummaryIdx >= 0) {
+		const existingSummary = opts.content[existingSummaryIdx]?.text ?? "";
+		const parts = opts.content
+			.filter((p) => p.type === "text" && typeof p.text === "string")
+			.map((p) => p.text ?? "");
+		if (measureTextView(parts) <= windowCap) {
+			return {
+				content: opts.content.map((p) => ({ ...p })),
+				summary: existingSummary,
+				bodyText: baseContent
+					.filter((p) => p.type === "text" && typeof p.text === "string")
+					.map((p) => p.text ?? "")
+					.join("\n"),
+			};
+		}
+	}
+
 	const textParts: string[] = [];
-	for (const part of opts.content) {
+	for (const part of baseContent) {
 		if (part.type === "text" && typeof part.text === "string") {
 			textParts.push(part.text);
 		}
 	}
 	const joinedExisting = textParts.join("\n");
-	const existingTextBytes = Buffer.byteLength(joinedExisting, "utf8");
-	const joinSepBytes = Math.max(1, textParts.length);
-	const freeBytes = windowCap - existingTextBytes - joinSepBytes;
+	const existingTextBytes = measureTextView(textParts);
+	const freeBytes =
+		windowCap - existingTextBytes - (textParts.length > 0 ? 1 : 0);
 
 	const summaryBaseOpts: CodemodeSummaryOptions = {
 		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
 		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+		...(opts.flat !== undefined ? { flat: opts.flat } : {}),
 		...(opts.turnIndex !== undefined ? { turnIndex: opts.turnIndex } : {}),
 		...(opts.callId ? { callId: opts.callId } : {}),
 		...(opts.includeTimeoutNote ? { includeTimeoutNote: true } : {}),
+		...(opts.observedWallMs !== undefined
+			? { observedWallMs: opts.observedWallMs }
+			: {}),
+		...(opts.timeoutStage ? { timeoutStage: opts.timeoutStage } : {}),
 	};
 
 	// Zero-I/O check: if the complete unspilled summary fits inside freeBytes, append directly.
@@ -786,6 +898,8 @@ export function fitContentAndCodemodeSummary(opts: {
 			opts.details,
 			opts.scriptTimeoutMs,
 			opts.includeTimeoutNote,
+			opts.observedWallMs,
+			opts.timeoutStage,
 		);
 		if (
 			inlineFull !== null &&
@@ -794,7 +908,7 @@ export function fitContentAndCodemodeSummary(opts: {
 		) {
 			return {
 				content: [
-					...opts.content.map((p) => ({ ...p })),
+					...baseContent.map((p) => ({ ...p })),
 					{ type: "text", text: inlineFull },
 				],
 				summary: inlineFull,
@@ -805,7 +919,7 @@ export function fitContentAndCodemodeSummary(opts: {
 
 	const targetReserve = Math.min(
 		MAX_CODEMODE_SUMMARY_BYTES,
-		Math.min(2_048, Math.max(384, Math.floor(windowCap * 0.35))),
+		Math.min(2_048, Math.max(256, Math.floor(windowCap * 0.35))),
 	);
 
 	// Fast path: existing text leaves ample room for a bounded summary without shrinking body.
@@ -822,7 +936,7 @@ export function fitContentAndCodemodeSummary(opts: {
 		if (!builtSummary) return null;
 		return {
 			content: [
-				...opts.content.map((p) => ({ ...p })),
+				...baseContent.map((p) => ({ ...p })),
 				{ type: "text", text: builtSummary.summary },
 			],
 			summary: builtSummary.summary,
@@ -830,11 +944,16 @@ export function fitContentAndCodemodeSummary(opts: {
 		};
 	}
 
-	// Co-budget path: build bounded summary first, then shrink/spill body text into remaining windowCap.
+	// Co-budget path via shared allocateRuns.
+	const alloc = allocateRuns({
+		sizes: [existingTextBytes, targetReserve],
+		budgetBytes: windowCap,
+		separatorCount: textParts.length > 0 ? 1 : 0,
+	});
 	const summaryMax = Math.min(
 		MAX_CODEMODE_SUMMARY_BYTES,
 		targetReserve,
-		Math.max(128, Math.floor(windowCap * 0.5)),
+		Math.max(alloc.shares[1] ?? 0, Math.min(128, Math.floor(windowCap * 0.5))),
 	);
 	const builtSummary = formatCodemodeSummaryInternal(
 		opts.details,
@@ -848,7 +967,12 @@ export function fitContentAndCodemodeSummary(opts: {
 	const { summary, writtenCallsHostPath } = builtSummary;
 
 	const summaryBytes = Buffer.byteLength(summary, "utf8");
-	const bodyBudget = windowCap - summaryBytes - 1;
+	const extraStubBytes =
+		textParts.length > 1 && baseContent.some((b) => b.type !== "text")
+			? (textParts.length - 1) *
+				(Buffer.byteLength("[see ctx_ptr above]", "utf8") + 1)
+			: 0;
+	const bodyBudget = windowCap - summaryBytes - 1 - extraStubBytes;
 	if (bodyBudget <= 0) {
 		removeSpillFile(writtenCallsHostPath);
 		return null;
@@ -856,7 +980,7 @@ export function fitContentAndCodemodeSummary(opts: {
 	if (existingTextBytes <= bodyBudget && textParts.length <= 1) {
 		return {
 			content: [
-				...opts.content.map((p) => ({ ...p })),
+				...baseContent.map((p) => ({ ...p })),
 				{ type: "text", text: summary },
 			],
 			summary,
@@ -867,36 +991,48 @@ export function fitContentAndCodemodeSummary(opts: {
 	const sepLen = Buffer.byteLength(SLICE_SEP_LOCAL, "utf8");
 	const firstLine = joinedExisting.split("\n", 1)[0] ?? "";
 
-	// Case 1: Body was already spilled to disk as a CtxPtrRecord by ctx_snr_plugin;
-	// keep the lossless pointer intact and trim only the inline slice digest.
+	// Case 1: Body was already spilled to disk as a verified CtxPtrRecord.
 	if (textParts.length === 1 && firstLine.includes(CTX_PTR_MARKER)) {
 		try {
 			const parsed: unknown = JSON.parse(firstLine);
 			if (isPlainRecord(parsed) && typeof parsed.ptr === "string") {
 				const rec = parsed as unknown as CtxPtrRecord;
-				const fitted =
-					fitCtxPtrHeader(rec, Math.max(256, bodyBudget - sepLen - 64)) ??
-					fitCtxPtrHeader(rec, bodyBudget);
-				if (fitted) {
-					const headerBytes = Buffer.byteLength(fitted.headerLine, "utf8");
-					const rem = bodyBudget - headerBytes - sepLen;
-					const afterFirst = joinedExisting.slice(firstLine.length);
-					const sliceBody = afterFirst.startsWith(SLICE_SEP_LOCAL)
-						? afterFirst.slice(SLICE_SEP_LOCAL.length)
-						: afterFirst.replace(/^\n/, "");
-					const nextBody =
-						rem <= 0
-							? fitted.headerLine
-							: `${fitted.headerLine}${SLICE_SEP_LOCAL}${sliceUtf8HeadTailLocal(sliceBody, rem, "\n...\n", 0.55)}`;
-					return {
-						content: replaceTextBlocksPreservingOrder(
-							opts.content,
+				const verified = verifyExistingSpillReadable(rec, {
+					...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+					...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+					...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+				});
+				if (verified) {
+					const fitted =
+						fitCtxPtrHeader(rec, Math.max(0, bodyBudget - sepLen - 64)) ??
+						fitCtxPtrHeader(rec, bodyBudget);
+					if (fitted) {
+						const headerBytes = Buffer.byteLength(fitted.headerLine, "utf8");
+						const rem = bodyBudget - headerBytes - sepLen;
+						const afterFirst = joinedExisting.slice(firstLine.length);
+						const sliceBody = afterFirst.startsWith(SLICE_SEP_LOCAL)
+							? afterFirst.slice(SLICE_SEP_LOCAL.length)
+							: afterFirst.replace(/^\n/, "");
+						const nextBody =
+							rem <= 0
+								? fitted.headerLine
+								: `${fitted.headerLine}${SLICE_SEP_LOCAL}${sliceUtf8HeadTail(sliceBody, rem, "\n...\n", 0.55)}`;
+						const finalContent = replaceTextBlocksPreservingOrder(
+							baseContent,
 							nextBody,
 							summary,
-						),
-						summary,
-						bodyText: nextBody,
-					};
+						);
+						const finalParts = finalContent
+							.filter((p) => p.type === "text" && typeof p.text === "string")
+							.map((p) => p.text as string);
+						if (measureTextView(finalParts) <= windowCap) {
+							return {
+								content: finalContent,
+								summary,
+								bodyText: nextBody,
+							};
+						}
+					}
 				}
 			}
 		} catch {
@@ -904,32 +1040,11 @@ export function fitContentAndCodemodeSummary(opts: {
 		}
 	}
 
-	// Case 2: Body was not yet spilled (e.g. 4,088 B <= 4,096 B before summary was added);
-	// persist full raw body to disk as a valid CtxPtrRecord before trimming inline text.
+	// Case 2: Persist full raw body via shared entropy/spill primitives.
 	const rawBuf = Buffer.from(joinedExisting, "utf8");
-	const gzRatio =
-		rawBuf.length === 0
-			? 1
-			: Number(
-					Math.min(
-						1,
-						Math.max(
-							0.0001,
-							deflateSync(rawBuf, { level: 6 }).length / rawBuf.length,
-						),
-					).toFixed(4),
-				);
-	const nonEmptyLines = joinedExisting
-		.split(/\r?\n/)
-		.map((l) => l.trim())
-		.filter((l) => l.length > 0);
-	const uniqRatio =
-		nonEmptyLines.length === 0
-			? 1
-			: Number((new Set(nonEmptyLines).size / nonEmptyLines.length).toFixed(4));
-	const entropy = Number(
-		Math.min(1, Math.max(0.05, gzRatio ** 0.6 * uniqRatio ** 0.4)).toFixed(4),
-	);
+	const gzRatio = computeGzRatio(rawBuf);
+	const uniqRatio = computeUniqLineRatio(joinedExisting);
+	const entropy = computeEffectiveEntropy(gzRatio, uniqRatio);
 	const effectiveSpillDir = opts.spillDir?.trim() || getDefaultSpillDir();
 	const built = buildCtxPtrRecord({
 		rawData: rawBuf,
@@ -938,6 +1053,7 @@ export function fitContentAndCodemodeSummary(opts: {
 		spillDir: effectiveSpillDir,
 		...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
 		...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+		...(opts.flat !== undefined ? { flat: opts.flat } : {}),
 		estTok: Math.ceil(joinedExisting.length * 0.42),
 		gzRatio,
 		uniqLineRatio: uniqRatio,
@@ -948,7 +1064,6 @@ export function fitContentAndCodemodeSummary(opts: {
 	});
 	if (built.status === "failed") {
 		removeSpillFile(writtenCallsHostPath);
-		// Fail closed: never discard unspilled tool text if disk persistence failed.
 		if (freeBytes >= 82) {
 			const tinySummary = formatCodemodeSummary(
 				opts.details,
@@ -961,7 +1076,7 @@ export function fitContentAndCodemodeSummary(opts: {
 			if (tinySummary) {
 				return {
 					content: [
-						...opts.content.map((p) => ({ ...p })),
+						...baseContent.map((p) => ({ ...p })),
 						{ type: "text", text: tinySummary },
 					],
 					summary: tinySummary,
@@ -973,7 +1088,7 @@ export function fitContentAndCodemodeSummary(opts: {
 	}
 
 	const fitted =
-		fitCtxPtrHeader(built.record, Math.max(256, bodyBudget - sepLen - 64)) ??
+		fitCtxPtrHeader(built.record, Math.max(0, bodyBudget - sepLen - 64)) ??
 		fitCtxPtrHeader(built.record, bodyBudget);
 	if (!fitted) {
 		removeSpillFile(built.writtenHostPath);
@@ -983,252 +1098,36 @@ export function fitContentAndCodemodeSummary(opts: {
 	const headerBytes = Buffer.byteLength(fitted.headerLine, "utf8");
 	const rem = bodyBudget - headerBytes - sepLen;
 	const omitBanner = `\n...[spilled ${rawBuf.length}B -> ${fitted.record.ptr}]...\n`;
+	const digestSource =
+		baseContent.some((b) => b.type !== "text") && textParts.length > 1
+			? (textParts[0] ?? "")
+			: joinedExisting;
 	let digest =
-		rem <= 0
-			? ""
-			: sliceUtf8HeadTailLocal(joinedExisting, rem, omitBanner, 0.45);
+		rem <= 0 ? "" : sliceUtf8HeadTail(digestSource, rem, omitBanner, 0.45);
 	if (rem > 0 && Buffer.byteLength(digest, "utf8") > rem) {
-		digest = sliceUtf8HeadTailLocal(digest, rem, "\n...\n", 0.45);
+		digest = sliceUtf8HeadTail(digest, rem, "\n...\n", 0.45);
 	}
 	const nextBody =
 		rem <= 0
 			? fitted.headerLine
 			: `${fitted.headerLine}${SLICE_SEP_LOCAL}${digest}`;
+	const finalContent = replaceTextBlocksPreservingOrder(
+		baseContent,
+		nextBody,
+		summary,
+	);
+	const finalParts = finalContent
+		.filter((p) => p.type === "text" && typeof p.text === "string")
+		.map((p) => p.text as string);
+	if (measureTextView(finalParts) > windowCap) {
+		removeSpillFile(built.writtenHostPath);
+		removeSpillFile(writtenCallsHostPath);
+		return null;
+	}
 	return {
-		content: replaceTextBlocksPreservingOrder(opts.content, nextBody, summary),
+		content: finalContent,
 		summary,
 		bodyText: nextBody,
-	};
-}
-
-export function stepWatchdogTick(ctx: {
-	readonly command: string;
-	readonly stream: HazardStreamState;
-	readonly nowMs: number;
-	readonly previousPhase: LivenessPhase;
-	readonly strictness?: number;
-	readonly hardCaps?: HardCaps;
-	readonly familyQuantiles?: ReadonlyMap<string, number>;
-	readonly policyOverride?: Partial<FailFastPolicy>;
-	readonly onPhaseChange?: (event: LivenessEvent) => void;
-}): SurvivalEvaluation {
-	const ev = evaluateSurvivalState({
-		command: ctx.command,
-		stream: ctx.stream,
-		nowMs: ctx.nowMs,
-		...(ctx.strictness !== undefined ? { strictness: ctx.strictness } : {}),
-		...(ctx.hardCaps !== undefined ? { hardCaps: ctx.hardCaps } : {}),
-		...(ctx.familyQuantiles !== undefined
-			? { familyQuantiles: ctx.familyQuantiles }
-			: {}),
-		...(ctx.policyOverride !== undefined
-			? { policyOverride: ctx.policyOverride }
-			: {}),
-	});
-	if (ev.phase !== ctx.previousPhase && ctx.onPhaseChange) {
-		ctx.onPhaseChange({
-			command: ctx.command,
-			phase: ev.phase,
-			previousPhase: ctx.previousPhase,
-			reason: ev.reason,
-			liveness: ev.liveness,
-			phiIdle: ev.phiIdle,
-			hWall: ev.hWall,
-			tSilentMs: ev.tSilentMs,
-			elapsedMs: ev.elapsedMs,
-			family: ev.family,
-		});
-	}
-	return ev;
-}
-
-export function wrapBashOperations(
-	baseOps: BashOperationsLike,
-	opts: WatchdogWrapOptions = {},
-): BashOperationsLike {
-	const familyQuantiles = opts.familyQuantiles ?? new Map<string, number>();
-	const nowFn = opts.now ?? (() => Date.now());
-	const tickIntervalMs = Math.max(
-		10,
-		opts.tickIntervalMs ?? DEFAULT_WATCHDOG_TICK_MS,
-	);
-	const maxCaptureBytes = opts.maxCaptureBytes ?? MAX_WATCHDOG_CAPTURE_BYTES;
-	const tailMaxBytes = opts.tailMaxBytes ?? PROGRAM_TIMEOUT_TAIL_BYTES;
-
-	return {
-		exec: async (command, cwd, execOptions) => {
-			if (execOptions.signal?.aborted) {
-				throw new Error("aborted");
-			}
-
-			const liveCfg = opts.getConfig?.();
-			const strictness = liveCfg?.strictness ?? opts.strictness ?? 0.3;
-			const hardCaps = liveCfg?.hardCaps ?? opts.hardCaps ?? {};
-			const spillDir = liveCfg?.spillDir ?? opts.spillDir;
-			const displayDir = liveCfg?.displayDir ?? opts.displayDir;
-			const sessionId =
-				opts.getSessionId?.() ?? liveCfg?.sessionId ?? opts.sessionId;
-
-			let effectiveTimeout: number | undefined;
-			if (execOptions.timeout !== undefined) {
-				// Preserve explicit caller timeout verbatim: fractional seconds stay exact,
-				// and invalid values (<= 0, NaN, Infinity) pass through to host validation.
-				effectiveTimeout = execOptions.timeout;
-				if (
-					hardCaps.maxBashSec !== undefined &&
-					Number.isFinite(effectiveTimeout) &&
-					effectiveTimeout > 0
-				) {
-					effectiveTimeout = Math.min(effectiveTimeout, hardCaps.maxBashSec);
-				}
-			} else {
-				effectiveTimeout = hardCaps.defaultBashSec;
-				if (hardCaps.maxBashSec !== undefined) {
-					effectiveTimeout =
-						effectiveTimeout !== undefined
-							? Math.min(effectiveTimeout, hardCaps.maxBashSec)
-							: hardCaps.maxBashSec;
-				}
-			}
-
-			const startedAtMs = nowFn();
-			let stream = createHazardStreamState(startedAtMs);
-			let currentPhase: LivenessPhase = "ok";
-			let watchdogTerminated = false;
-			let terminationReason: TerminationReason = "none";
-			let callerAborted = false;
-
-			const internalAbort = new AbortController();
-			const onCallerAbort = (): void => {
-				callerAborted = true;
-				internalAbort.abort();
-			};
-			execOptions.signal?.addEventListener("abort", onCallerAbort, {
-				once: true,
-			});
-
-			const captureRing = createRollingTailBuffer(maxCaptureBytes);
-			const tailRing = createRollingTailBuffer(tailMaxBytes);
-			const wrappedOnData = (chunk: Buffer): void => {
-				stream = recordChunkInterval(stream, nowFn());
-				if (currentPhase === "warn") {
-					currentPhase = "ok";
-					opts.onLiveness?.(null);
-				}
-				captureRing.push(chunk);
-				tailRing.push(chunk);
-				execOptions.onData(chunk);
-			};
-
-			const evaluateAndAct = (): void => {
-				if (watchdogTerminated || callerAborted) return;
-				const ev = stepWatchdogTick({
-					command,
-					stream,
-					nowMs: nowFn(),
-					previousPhase: currentPhase,
-					strictness,
-					hardCaps,
-					familyQuantiles,
-					...(opts.policyOverride !== undefined
-						? { policyOverride: opts.policyOverride }
-						: {}),
-					onPhaseChange: (event) => {
-						if (event.phase === "ok") {
-							opts.onLiveness?.(null);
-						} else {
-							opts.onLiveness?.(event);
-						}
-					},
-				});
-				currentPhase = ev.phase;
-				if (ev.phase === "terminate") {
-					watchdogTerminated = true;
-					terminationReason = ev.reason;
-					internalAbort.abort();
-				}
-			};
-
-			const timer = setInterval(evaluateAndAct, tickIntervalMs);
-			timer.unref?.();
-
-			const emitReceipt = (): { readonly exitCode: 124 } => {
-				const rawOutput = captureRing.toBuffer();
-				const tailOutput = tailRing.toBuffer();
-				const receipt = formatTimeoutReceipt({
-					elapsedMs: nowFn() - startedAtMs,
-					rawOutput,
-					tailOutput,
-					capturedBytes: captureRing.capturedBytes(),
-					totalBytes: captureRing.totalBytes(),
-					reason: terminationReason === "none" ? "hard_cap" : terminationReason,
-					...(spillDir ? { spillDir } : {}),
-					...(displayDir ? { displayDir } : {}),
-					...(sessionId ? { sessionId } : {}),
-					...(opts.flat !== undefined ? { flat: opts.flat } : {}),
-					turnIndex: opts.getTurnIndex?.() ?? 0,
-					callId: `bash_${Math.round(startedAtMs)}`,
-					tailMaxBytes,
-				});
-				execOptions.onData(
-					Buffer.from(`\n${JSON.stringify(receipt)}\n`, "utf8"),
-				);
-				return { exitCode: 124 };
-			};
-
-			try {
-				const result = await baseOps.exec(command, cwd, {
-					onData: wrappedOnData,
-					signal: internalAbort.signal,
-					...(effectiveTimeout !== undefined
-						? { timeout: effectiveTimeout }
-						: {}),
-					...(execOptions.env !== undefined ? { env: execOptions.env } : {}),
-				});
-
-				if (callerAborted) {
-					throw new Error("aborted");
-				}
-				if (
-					watchdogTerminated ||
-					(opts.treatExitCode124AsTimeout === true && result.exitCode === 124)
-				) {
-					return emitReceipt();
-				}
-
-				const elapsedSec = Math.max(0.1, (nowFn() - startedAtMs) / 1000);
-				if (result.exitCode === 0 && elapsedSec >= 5) {
-					const { family, baseQuantileSec } = classifyCommandFamily(command);
-					updateFamilyQuantile(
-						familyQuantiles,
-						family,
-						elapsedSec,
-						baseQuantileSec,
-					);
-				}
-				return result;
-			} catch (err) {
-				if (callerAborted) {
-					throw err;
-				}
-				if (
-					watchdogTerminated ||
-					(err instanceof Error && err.message.startsWith("timeout:"))
-				) {
-					if (terminationReason === "none") {
-						terminationReason = "hard_cap";
-					}
-					return emitReceipt();
-				}
-				throw err;
-			} finally {
-				clearInterval(timer);
-				execOptions.signal?.removeEventListener("abort", onCallerAbort);
-				if (currentPhase !== "ok") {
-					opts.onLiveness?.(null);
-				}
-			}
-		},
 	};
 }
 

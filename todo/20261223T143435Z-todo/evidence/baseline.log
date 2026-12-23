@@ -1,0 +1,126 @@
+bun run lint
+20261223T143455Z
+$ bunx @biomejs/biome check .
+Checked 34 files in 60ms. No fixes applied.
+rc=0
+bun run check:dag
+20261223T143455Z
+$ bun scripts/check_dag.ts
+{
+  "dag_cycles": 0,
+  "layer_violations": 0,
+  "bun_globals_in_src": 0,
+  "privacy_or_harbor_leaks": 0,
+  "files_checked": 11,
+  "edges_checked": 25,
+  "errors": []
+}
+rc=0
+bun run typecheck
+20261223T143455Z
+$ bunx tsc --noEmit && bunx tsc -p tsconfig.build.json --noEmit
+rc=0
+bun test tests/
+20261223T143457Z
+bun test v1.4.5 (a7733435c)
+
+tests/watchdog.test.ts:
+(pass) streaming bash watchdog and codemode deadline guard > terminates silent grandchild tree with exit_code=124, 0 orphan PIDs, tail<=2048B, and temp disk ptr [303.19ms]
+(pass) streaming bash watchdog and codemode deadline guard > patches codemode script options and summarizes timeout nested calls [0.51ms]
+
+tests/telemetry.test.ts:
+(pass) rho_ewma > log-space EWMA converges within 10% and beats static 0.535 across prose, code, and dense hex regimes [0.96ms]
+(pass) think_compat > forbids historical thinking stripping on reasoning/signature-required providers [0.07ms]
+
+tests/review_regressions.test.ts:
+(pass) review regressions (#01-#12) > #01 fail-closed spill on write error and missing spillDir; skipDiskWrite still simulates [4.04ms]
+(pass) review regressions (#01-#12) > #02 session isolation, normalized callId hashing, and non-reusable filenames [3.14ms]
+(pass) review regressions (#01-#12) > #03 mixed text+image blocks preserve order, image bytes, and captions in fast and slow paths [2.05ms]
+(pass) review regressions (#01-#12) > #04 causal telemetry pairs deltaTok with turn k-1 post-admission chars and invalidates on model_select/input/abort [0.63ms]
+(pass) review regressions (#01-#12) > #05 StateAnchor correlates toolCall/toolResult for files_written and verified vs mentioned URLs [0.34ms]
+(pass) review regressions (#01-#12) > #06 short context window (8192) scales minReclaimTok and triggers compaction [0.68ms]
+(pass) review regressions (#01-#12) > #07 StateAnchor strictly enforces serialized budget even with 2 huge paths [0.04ms]
+(pass) review regressions (#01-#12) > #08 watchdog distinguishes normal exit 124, backend timeout, silence kill, and caller abort [30.42ms]
+(pass) review regressions (#01-#12) > #09 rolling tail preserves FINAL_MARKER past 2 MiB and caps invalid UTF-8 tail <= 2048 B [3.52ms]
+(pass) review regressions (#01-#12) > #10 failFastPlugin inherits shellPath and shellCommandPrefix from getSettings() without double-prefixing user_bash [0.60ms]
+(pass) review regressions (#01-#12) > #11 defaultBashSec applies without maxBashSec and short sessionDeadlineSec fires smoothly [0.09ms]
+(pass) review regressions (#01-#12) > #12 cmdSigByCallId skips nested calls, deletes on image-only results, and bounds orphans <= 256 [0.49ms]
+
+tests/reaudit_boundaries.test.ts:
+(pass) re-audit boundary fixes (A-H) > A: preserves fractional timeouts and rejects invalid timeout while honoring default/max caps [51.91ms]
+(pass) re-audit boundary fixes (A-H) > B: enforces whole-message text budget across mixed text+image blocks [2.03ms]
+(pass) re-audit boundary fixes (A-H) > C: refuses to tombstone inline slices when existing spill file is unreadable or deleted [0.62ms]
+(pass) re-audit boundary fixes (A-H) > D: rejects net-expansion compaction epochs and rolls back created spill files [2.88ms]
+(pass) re-audit boundary fixes (A-H) > E: skips telemetry learning on mid-turn steer, between-turn input, other drafts, and external shrink [0.40ms]
+(pass) re-audit boundary fixes (A-H) > F: separates unverified read/write URLs from probed URLs and preserves full write path [0.14ms]
+(pass) re-audit boundary fixes (A-H) > G: folds 150,000 low-entropy lines without stack overflow [60.97ms]
+(pass) re-audit boundary fixes (A-H) > H: fits multibyte CJK URL header inside budget without breaking line-1 JSON [1.14ms]
+
+tests/nl_wrapup_plugin.test.ts:
+(pass) generalized NL wrap-up recovery > intercepts stopReason=length and empty {} required-arg tool calls with max_recoveries=1 [0.11ms]
+(pass) generalized NL wrap-up recovery > emits deadline wrap-up cue ONLY when hardCaps.sessionDeadlineSec is explicitly set [0.04ms]
+(pass) generalized NL wrap-up recovery > emits NL_LENGTH_CUE on length-truncated empty write/codemode tool calls [0.05ms]
+
+tests/hazard_survival.test.ts:
+(pass) Phi-accrual silence + command-family wall hazard > keeps active streaming builds alive (FPR <= 2%) while detecting 100% of silent hangs in <= 60s [12.71ms]
+(pass) Phi-accrual silence + command-family wall hazard > liveness recovers on new chunk, hardCaps overrides deterministically, and state is bounded [0.17ms]
+
+tests/ext_fail_fast.test.ts:
+(pass) standalone fail_fast_plugin registration and non-blocking TUI status > registers decorated bash tool, user_bash, codemode guard, and non-blocking ctx.ui.setStatus [0.90ms]
+
+tests/ext_ctx_coexistence.test.ts:
+(pass) standalone ctx_snr_plugin manifest, live model_select, and hook isolation > declares valid pi-package manifest, adapts live on model_select, persists state, and avoids provider-hook collisions [0.41ms]
+(pass) standalone ctx_snr_plugin manifest, live model_select, and hook isolation > tracks intra-turn turnAddedTok, reconstructs branch on resume, resets on abort, and returns modified deref slices [2.03ms]
+
+tests/epoch_compaction.test.ts:
+(pass) hysteresis Epoch compaction and ACT-R utility eviction > ranks candidates by Priority=tok^beta/U_ret, preserves user+toolCall spine, gates thinking by compat, emits <=400 tok StateAnchor [2.96ms]
+(pass) hysteresis Epoch compaction and ACT-R utility eviction > Definition-A nestedCalls extraction, delete-then-add recency, boilerplate URL filter, and trim-to-0 drop order [0.17ms]
+
+tests/config_policy.test.ts:
+(pass) ctx_policy > derives continuous (u_low, u_high, b_max) with piecewise kappa and interior monotonicity [0.14ms]
+(pass) ctx_policy > entropy folding and cross-platform atomic spill primitives satisfy bounds [0.46ms]
+(pass) fail_fast_policy > derives strictly decreasing Phi_crit and wallHazardScale and preserves hardCaps [0.08ms]
+
+tests/audit5_regressions.test.ts:
+(pass) audit5 fixes (S1-S6) > S1 & S2: ordinary script errors printing 'Script timed out' stay ordinary, while host-truncated fullOutputPath timeouts still emit receipts [220.54ms]
+(pass) audit5 fixes (S1-S6) > S3: admitMixedToolBlocks keeps mixed text+image blocks within budget across both short and 380+-byte spillDir paths [2.29ms]
+(pass) audit5 fixes (S1-S6) > S4a, S4b & S5: co-budgets codemode body + summary within active window cap, obeys maxBytes=256 without orphan spills, and preserves lossless calls_ptr [4.13ms]
+(pass) audit5 fixes (S1-S6) > S6: explicit false on ctx-force-prune-thinking via Pi SDK overrides initialConfig.forcePruneThinking=true [0.28ms]
+
+tests/audit4_regressions.test.ts:
+(pass) audit4 fixes (R1a-R6) > R1a & R1b: detects timeout at any position (including spilled text) and bounds 1000-call summary under B_CAP [2.94ms]
+(pass) audit4 fixes (R1a-R6) > R2: includes current image token cost in turn-end compaction trigger check [0.86ms]
+(pass) audit4 fixes (R1a-R6) > R3: preserves programmatic plugin defaults when CLI flags are omitted and honors explicit flags [0.26ms]
+(pass) audit4 fixes (R1a-R6) > R4: preserves all affordable image-adjacent captions standalone for n = 8, 9, 10 [1.28ms]
+(pass) audit4 fixes (R1a-R6) > R5 & R6: resets reused toolCallIds and preserves non-root trailing slashes in URLs [0.14ms]
+
+tests/audit3_regressions.test.ts:
+(pass) audit3 regressions (I-P) > I: preserves appended codemode timeout summary when block 0 contains an existing CtxPtr [0.66ms]
+(pass) audit3 regressions (I-P) > J: reconciles claimed token savings exactly with estimateMsgTokens across multi-block text messages [1.03ms]
+(pass) audit3 regressions (I-P) > K: preserves image-adjacent short caption between image and huge text across fast and slow paths [0.83ms]
+(pass) audit3 regressions (I-P) > L: resolves relative and absolute spillDir identically without doubling [0.51ms]
+(pass) audit3 regressions (I-P) > M: excludes stale deleted spill files from StateAnchor.compacted_ptrs [0.65ms]
+(pass) audit3 regressions (I-P) > N: rejects printf literals and unvisited body links from verified_addrs_urls [0.15ms]
+(pass) audit3 regressions (I-P) > O: reports per-call codemode timeout_ms in script_timeout_ms summary [0.27ms]
+(pass) audit3 regressions (I-P) > P: accounts for image tokens independently and skips EWMA density update on image turns [0.27ms]
+
+tests/admission.test.ts:
+(pass) continuous occupancy-entropy Pass-by-Pointer admission > monotonic budget <= 64 KiB, nested bypass, crash-atomic spill, and UTF-8 safety [1.86ms]
+(pass) continuous occupancy-entropy Pass-by-Pointer admission > calibrates worst-case corner >= 16,384 B and enforces non-recursive 32,768 B deref cap [0.60ms]
+{"bench":"admission_pure_compute","stats":{"8k_rep":{"med":0.091,"p99":0.141},"8k_var":{"med":0.072,"p99":0.11},"32k_rep":{"med":0.324,"p99":0.995},"32k_var":{"med":0.446,"p99":0.978},"128k_rep":{"med":1.243,"p99":1.886},"128k_var":{"med":2.078,"p99":2.75}},"pooled_med_ms":0.431,"pooled_p99_ms":2.434}
+(pass) continuous occupancy-entropy Pass-by-Pointer admission > stratified pure-compute admission timing stays within SLA [1320.25ms]
+
+ 57 pass
+ 0 fail
+ 574 expect() calls
+Ran 57 tests across 14 files. [2.07s]
+rc=0
+bun run build
+20261223T143500Z
+$ rm -rf dist && bunx tsc -p tsconfig.build.json
+rc=0
+npm pack --silent
+20261223T143500Z
+$ rm -rf dist && bunx tsc -p tsconfig.build.json
+pi-adafastfailcpt-0.2.0.tgz
+rc=0

@@ -125,6 +125,35 @@ export interface CtxPluginState {
 }
 
 const MAX_CMD_SIG_ENTRIES = 256;
+const lastProjectionSigByState = new WeakMap<CtxPluginState, string>();
+const projectionGenByState = new WeakMap<CtxPluginState, number>();
+
+function invalidateProjection(
+	state: CtxPluginState,
+	opts?: {
+		readonly nextPromptTok?: number;
+		readonly clearTurnAdded?: boolean;
+	},
+): void {
+	const nextGen = (projectionGenByState.get(state) ?? 0) + 1;
+	projectionGenByState.set(state, nextGen);
+	lastProjectionSigByState.delete(state);
+	state.telemetryBaselineValid = false;
+	state.pendingDeltaChars = 0;
+	state.accChars = 0;
+	if (opts?.clearTurnAdded !== false) {
+		state.turnAddedTok = 0;
+	}
+	if (
+		opts?.nextPromptTok !== undefined &&
+		Number.isFinite(opts.nextPromptTok)
+	) {
+		const tok = Math.max(0, opts.nextPromptTok);
+		state.prevPromptTok = tok;
+		state.lastPromptTok = tok;
+		state.turnStartUsageTok = tok;
+	}
+}
 
 function makeInstanceSessionId(): string {
 	return `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
@@ -223,11 +252,66 @@ export function reconstructBranchTokens(
 	rhoHat = 0.42,
 ): number {
 	if (!Array.isArray(branch) || branch.length === 0) return 0;
+
+	// Replicate Pi 1.11.0 buildContextEntries compaction semantics: find the latest
+	// compaction entry, include its summary, retain entries from firstKeptEntryId
+	// through the compaction entry (excluding older compactions & pre-compaction
+	// system messages), plus all entries after the compaction.
+	let latestCompactionIdx = -1;
+	let firstKeptEntryId: string | undefined;
+	for (let i = branch.length - 1; i >= 0; i -= 1) {
+		const raw = branch[i];
+		if (typeof raw !== "object" || raw === null) continue;
+		const e = raw as {
+			readonly type?: unknown;
+			readonly firstKeptEntryId?: unknown;
+		};
+		if (e.type === "compaction") {
+			latestCompactionIdx = i;
+			firstKeptEntryId =
+				typeof e.firstKeptEntryId === "string" ? e.firstKeptEntryId : undefined;
+			break;
+		}
+	}
+
+	const visibleEntries: unknown[] = [];
+	if (latestCompactionIdx === -1) {
+		for (const raw of branch) visibleEntries.push(raw);
+	} else {
+		const comp = branch[latestCompactionIdx];
+		visibleEntries.push(comp);
+		let foundFirstKept = false;
+		if (firstKeptEntryId) {
+			for (let i = 0; i < latestCompactionIdx; i += 1) {
+				const raw = branch[i];
+				if (typeof raw !== "object" || raw === null) continue;
+				const e = raw as {
+					readonly id?: unknown;
+					readonly type?: unknown;
+					readonly message?: { readonly role?: unknown };
+				};
+				if (e.id === firstKeptEntryId) {
+					foundFirstKept = true;
+				}
+				if (
+					foundFirstKept &&
+					e.type !== "compaction" &&
+					!(e.type === "message" && e.message?.role === "system")
+				) {
+					visibleEntries.push(raw);
+				}
+			}
+		}
+		for (let i = latestCompactionIdx + 1; i < branch.length; i += 1) {
+			visibleEntries.push(branch[i]);
+		}
+	}
+
 	const editsByTarget = new Map<
 		string,
 		readonly Record<string, unknown>[] | null
 	>();
-	for (const raw of branch) {
+	for (const raw of visibleEntries) {
 		if (typeof raw !== "object" || raw === null) continue;
 		const e = raw as {
 			readonly type?: unknown;
@@ -250,11 +334,12 @@ export function reconstructBranchTokens(
 		}
 	}
 	let total = 0;
-	for (const raw of branch) {
+	for (const raw of visibleEntries) {
 		if (typeof raw !== "object" || raw === null) continue;
 		const e = raw as {
 			readonly id?: unknown;
 			readonly type?: unknown;
+			readonly summary?: unknown;
 			readonly content?: unknown;
 			readonly message?: {
 				readonly role?: unknown;
@@ -262,6 +347,16 @@ export function reconstructBranchTokens(
 			};
 		};
 		const id = typeof e.id === "string" ? e.id : "";
+		if (
+			(e.type === "compaction" || e.type === "branch_summary") &&
+			typeof e.summary === "string"
+		) {
+			total += estimateMessageTokens(
+				{ role: "custom", content: e.summary },
+				rhoHat,
+			);
+			continue;
+		}
 		if (e.type === "custom_message" && typeof e.content === "string") {
 			total += estimateMessageTokens(
 				{ role: "custom", content: e.content },
@@ -326,7 +421,26 @@ export function handleToolResult(
 
 	if (event.parentToolCallId !== undefined) return undefined;
 	const hasText = event.content.some((p) => p.type === "text");
-	if (!hasText) return undefined;
+	const hasNonText = hasNonTextParts(event.content);
+	if (!hasText) {
+		// Still account for image/audio-only tool results in intra-turn occupancy.
+		if (hasNonText) {
+			const rhoForNonText = state.telemetryState?.rhoHat ?? 0.42;
+			state.turnAddedTok += estimateMessageTokens(
+				{
+					role: "toolResult",
+					content: event.content as unknown as readonly {
+						readonly type: string;
+						readonly text?: string;
+						readonly thinking?: string;
+						readonly [key: string]: unknown;
+					}[],
+				},
+				rhoForNonText,
+			);
+		}
+		return undefined;
+	}
 
 	const model = readModelContext(ctx, state.currentModel);
 	if (model) {
@@ -377,8 +491,11 @@ export function handleToolResult(
 				? 1
 				: 0;
 
-	const hasNonText = event.content.some((p) => p.type !== "text");
 	if (hasNonText) {
+		const origJoinedText = event.content
+			.filter((p) => p.type === "text")
+			.map((p) => (typeof p.text === "string" ? p.text : ""))
+			.join("\n");
 		const mixed = admitMixedToolBlocks({
 			blocks: event.content,
 			turnIndex: state.turnIndex,
@@ -410,11 +527,21 @@ export function handleToolResult(
 			rhoForEst,
 		);
 		if (!mixed.modified) return undefined;
+		const nextJoinedText = mixed.blocks
+			.filter((p) => p.type === "text")
+			.map((p) => (typeof p.text === "string" ? p.text : ""))
+			.join("\n");
+		const nextStructured =
+			rawStructured &&
+			typeof rawStructured.output === "string" &&
+			rawStructured.output === origJoinedText
+				? { ...rawStructured, output: nextJoinedText }
+				: rawStructured;
 		return {
 			content: mixed.blocks,
 			...(event.details !== undefined ? { details: event.details } : {}),
-			...(rawStructured !== undefined
-				? { structuredContent: rawStructured }
+			...(nextStructured !== undefined
+				? { structuredContent: nextStructured }
 				: {}),
 		};
 	}
@@ -448,7 +575,9 @@ export function handleToolResult(
 	if (!admitted.modified) return undefined;
 
 	const nextStructured =
-		rawStructured && typeof rawStructured.output === "string"
+		rawStructured &&
+		typeof rawStructured.output === "string" &&
+		rawStructured.output === combined
 			? { ...rawStructured, output: admitted.text }
 			: rawStructured;
 	return {
@@ -479,10 +608,7 @@ export function handleTurnEnd(
 		ctxEntriesCount < state.prevContextEntriesCount;
 
 	if (event.outcome === "aborted" || event.outcome === "error") {
-		state.telemetryBaselineValid = false;
-		state.pendingDeltaChars = 0;
-		state.accChars = 0;
-		state.turnAddedTok = 0;
+		invalidateProjection(state);
 		state.prevContextEntriesCount = ctxEntriesCount;
 		return undefined;
 	}
@@ -503,19 +629,6 @@ export function handleTurnEnd(
 			? Math.min(1, Math.max(0, usage.cacheRead / promptTok))
 			: undefined;
 
-	// Causal pairing: current promptTok reflects turn k-1's post-admission toolResults.
-	const deltaTok =
-		!externallyShrank &&
-		state.telemetryBaselineValid &&
-		state.prevPromptTok > 0 &&
-		promptTok > state.prevPromptTok
-			? promptTok - state.prevPromptTok
-			: undefined;
-	const deltaChars =
-		deltaTok !== undefined && state.pendingDeltaChars >= 100
-			? state.pendingDeltaChars
-			: undefined;
-
 	const rhoForEst = state.telemetryState?.rhoHat ?? 0.42;
 	let turnToolChars = 0;
 	let turnToolTok = 0;
@@ -530,6 +643,24 @@ export function handleTurnEnd(
 		);
 	}
 	const currentTok = promptTok + outputTok + turnToolTok;
+	const projGen = projectionGenByState.get(state) ?? 0;
+	const projSig = `${projGen}:${ctxEntriesCount}:${promptTok}:${outputTok}:${turnToolChars}`;
+	const duplicateProjection = lastProjectionSigByState.get(state) === projSig;
+	lastProjectionSigByState.set(state, projSig);
+
+	// Causal pairing: current promptTok reflects turn k-1's post-admission toolResults.
+	const deltaTok =
+		!duplicateProjection &&
+		!externallyShrank &&
+		state.telemetryBaselineValid &&
+		state.prevPromptTok > 0 &&
+		promptTok > state.prevPromptTok
+			? promptTok - state.prevPromptTok
+			: undefined;
+	const deltaChars =
+		deltaTok !== undefined && state.pendingDeltaChars >= 100
+			? state.pendingDeltaChars
+			: undefined;
 
 	const willContinue = event.toolResults.length > 0 || event.continue;
 	const plan = planTurnBoundary({
@@ -711,18 +842,39 @@ export function ctxSnrPlugin(
 			usageStart > 0
 				? usageStart
 				: reconstructBranchTokens(ctx?.sessionManager?.getBranch?.(), 0.42);
-		state.prevPromptTok = initTok;
-		state.lastPromptTok = initTok;
-		state.turnStartUsageTok = initTok;
-		state.turnAddedTok = 0;
-		state.pendingDeltaChars = 0;
-		state.accChars = 0;
-		state.telemetryBaselineValid = false;
+		invalidateProjection(state, { nextPromptTok: initTok });
 		state.inTurn = false;
 		state.pendingInputForNextBoundary = false;
 		state.prevContextEntriesCount = 0;
 		state.cmdSigByCallId.clear();
+		telemetryByModel.clear();
+		pendingFollowUpReset = false;
 		persistState("session_start");
+	});
+
+	const telemetryByModel = new Map<string, TelemetryState | undefined>();
+	let pendingFollowUpReset = false;
+
+	pi.on("session_compact", (_event, ctx) => {
+		const rho = state.telemetryState?.rhoHat ?? 0.42;
+		const usageNow = ctx?.getContextUsage?.()?.tokens;
+		const nextTok =
+			typeof usageNow === "number" && Number.isFinite(usageNow) && usageNow > 0
+				? usageNow
+				: reconstructBranchTokens(ctx?.sessionManager?.getBranch?.(), rho);
+		invalidateProjection(state, { nextPromptTok: nextTok });
+		state.prevContextEntriesCount = 0;
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		const rho = state.telemetryState?.rhoHat ?? 0.42;
+		const usageNow = ctx?.getContextUsage?.()?.tokens;
+		const nextTok =
+			typeof usageNow === "number" && Number.isFinite(usageNow) && usageNow > 0
+				? usageNow
+				: reconstructBranchTokens(ctx?.sessionManager?.getBranch?.(), rho);
+		invalidateProjection(state, { nextPromptTok: nextTok });
+		state.prevContextEntriesCount = 0;
 	});
 
 	const refreshLiveFlags = (modelOverride?: ModelMetadataLike): void => {
@@ -757,26 +909,35 @@ export function ctxSnrPlugin(
 
 	pi.on("model_select", (event, ctx) => {
 		const ev = event as { model?: ModelMetadataLike };
+		const prevKey = `${state.currentModel?.provider ?? ""}:${state.currentModel?.api ?? ""}:${state.currentModel?.id ?? ""}`;
+		telemetryByModel.set(prevKey, state.telemetryState);
 		const nextModel = ev.model ?? readModelContext(ctx, state.currentModel);
-		state.telemetryBaselineValid = false;
-		state.pendingDeltaChars = 0;
-		state.accChars = 0;
+		const nextKey = `${nextModel?.provider ?? ""}:${nextModel?.api ?? ""}:${nextModel?.id ?? ""}`;
+		if (nextKey !== prevKey) {
+			state.telemetryState = telemetryByModel.get(nextKey);
+		}
+		invalidateProjection(state, { clearTurnAdded: false });
 		refreshLiveFlags(nextModel);
 		persistState("model_select");
 	});
 
-	// Read-only hook: invalidate causal delta baseline on user interjection.
+	// Read-only hook: invalidate causal delta baseline on user interjection and
+	// scope NL recovery counts to each distinct user request incident.
 	pi.on("input", (event) => {
 		const ev = event as { streamingBehavior?: string } | undefined;
-		state.telemetryBaselineValid = false;
-		state.pendingDeltaChars = 0;
-		state.accChars = 0;
-		if (
-			state.inTurn ||
-			ev?.streamingBehavior === "steer" ||
-			ev?.streamingBehavior === "followUp"
-		) {
+		invalidateProjection(state, { clearTurnAdded: false });
+		if (ev?.streamingBehavior === "followUp") {
+			pendingFollowUpReset = true;
 			state.pendingInputForNextBoundary = true;
+		} else if (ev?.streamingBehavior === "steer") {
+			state.pendingInputForNextBoundary = true;
+		} else {
+			// Fresh top-level user request begins a new recovery incident while
+			// preserving session-level deadline phase.
+			state.nlState = { ...state.nlState, incidentRecoveries: 0 };
+			if (state.inTurn) {
+				state.pendingInputForNextBoundary = true;
+			}
 		}
 		return undefined;
 	});
@@ -786,6 +947,10 @@ export function ctxSnrPlugin(
 		state.turnIndex = ev.turnIndex ?? state.turnIndex;
 		state.inTurn = true;
 		state.turnAddedTok = 0;
+		if (pendingFollowUpReset) {
+			state.nlState = { ...state.nlState, incidentRecoveries: 0 };
+			pendingFollowUpReset = false;
+		}
 		const usageNow = ctx?.getContextUsage?.()?.tokens;
 		state.turnStartUsageTok =
 			typeof usageNow === "number" && Number.isFinite(usageNow) && usageNow > 0

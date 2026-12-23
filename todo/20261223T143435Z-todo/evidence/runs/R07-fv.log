@@ -1,0 +1,2 @@
+{"tier":"fv","case":"epoch","samples":7,"metrics":{"epoch_sha256":"998d6013f3baae57683dc7d2e496b13d6f41438fb53fe68492a6e91d05a7f361","lemmas_unsat":3,"ts_domain_cases":2}}
+{"qa_ok":true,"tier":"fv","case":"epoch","ts":"20261223T151409Z","head":"d98ca6f7cb65ce4fb800cd5a550cd7f69853446a","samples":7,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"epoch_sha256":"998d6013f3baae57683dc7d2e496b13d6f41438fb53fe68492a6e91d05a7f361","lemmas_unsat":3,"ts_domain_cases":2}}

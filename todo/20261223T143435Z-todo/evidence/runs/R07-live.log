@@ -1,0 +1,2 @@
+{"tier":"live","case":"epoch","samples":5,"metrics":{"protected_restricted_provenance":true,"unknown_provenance_kept":true,"rollback_leaks":0,"early_stop_evicted":17}}
+{"qa_ok":true,"tier":"live","case":"epoch","ts":"20261223T151421Z","head":"d98ca6f7cb65ce4fb800cd5a550cd7f69853446a","samples":5,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"protected_restricted_provenance":true,"unknown_provenance_kept":true,"rollback_leaks":0,"early_stop_evicted":17}}
