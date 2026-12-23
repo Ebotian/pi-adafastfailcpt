@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,6 +10,7 @@ import {
 	type PiExtensionApiLike,
 	type PiExtensionContextLike,
 	readModelContext,
+	reconstructBranchTokens,
 } from "../src/extensions/ctx_snr_plugin.ts";
 
 const PKG_ROOT = path.resolve(
@@ -75,7 +77,9 @@ describe("standalone ctx_snr_plugin manifest, live model_select, and hook isolat
 		expect(pkg.peerDependencies?.["@earendil-works/pi-coding-agent"]).toBe("*");
 		expect(pkg.pi?.extensions?.length).toBe(2);
 		for (const rel of pkg.pi?.extensions ?? []) {
-			expect(existsSync(path.join(PKG_ROOT, rel))).toBe(true);
+			expect(
+				readFileSync(path.join(PKG_ROOT, rel), "utf8").length,
+			).toBeGreaterThan(0);
 		}
 
 		const mock = createMockPi({ "ctx-pressure": "0.6" });
@@ -140,6 +144,177 @@ describe("standalone ctx_snr_plugin manifest, live model_select, and hook isolat
 			"cache_warming_decision",
 		]) {
 			expect(ourHooks.has(forbidden)).toBe(false);
+		}
+	});
+
+	test("tracks intra-turn turnAddedTok, reconstructs branch on resume, resets on abort, and returns modified deref slices", () => {
+		const dir = mkdtempSync(path.join(os.tmpdir(), "ada-ctx-life-"));
+		try {
+			const model = {
+				provider: "local",
+				id: "local-131k",
+				contextWindow: 131_072,
+				cost: { input: 0, cacheRead: 0 },
+			};
+			const branch = [
+				{
+					id: "m1",
+					type: "message",
+					message: { role: "user", content: "start task" },
+				},
+				{
+					id: "m2",
+					type: "message",
+					message: {
+						role: "toolResult",
+						content: [{ type: "text", text: "Z".repeat(40_000) }],
+					},
+				},
+				{
+					id: "e1",
+					type: "context_edit",
+					targetId: "m2",
+					replacement: { content: [{ type: "text", text: "tombstone" }] },
+				},
+			];
+			expect(reconstructBranchTokens(branch, 0.42)).toBeLessThan(100);
+
+			const mock = createMockPi({ "ctx-pressure": "0.35" });
+			const state = ctxSnrPlugin(mock.api, {
+				model,
+				pressure: 0.35,
+				spillDir: dir,
+				displaySpillDir: "/var/spool/cm-out",
+				flat: true,
+			});
+
+			// Resume with getContextUsage() unavailable -> uses getBranch reconstruction.
+			mock.emit(
+				"session_start",
+				{},
+				{
+					model,
+					sessionManager: { getBranch: () => branch },
+				},
+			);
+			expect(state.lastPromptTok).toBe(reconstructBranchTokens(branch, 0.42));
+			expect(state.turnAddedTok).toBe(0);
+
+			// Resume with finite positive getContextUsage() -> prefers usage tokens.
+			mock.emit(
+				"session_start",
+				{},
+				{
+					model,
+					getContextUsage: () => ({
+						tokens: 45_000,
+						contextWindow: 131_072,
+						percent: 34,
+					}),
+				},
+			);
+			expect(state.lastPromptTok).toBe(45_000);
+
+			// Multi-result turn with static getContextUsage(): turnAddedTok accumulates.
+			mock.emit(
+				"turn_start",
+				{ turnIndex: 1 },
+				{
+					model,
+					getContextUsage: () => ({
+						tokens: 45_000,
+						contextWindow: 131_072,
+						percent: 34,
+					}),
+				},
+			);
+			const varied15k = Array.from(
+				{ length: 750 },
+				(_, i) =>
+					`row_${i.toString(36)}_${((i * 2654435761) >>> 0).toString(16)}\n`,
+			)
+				.join("")
+				.slice(0, 15_000);
+			const r1 = mock.emit(
+				"tool_result",
+				{
+					toolCallId: "t1",
+					content: [{ type: "text", text: varied15k }],
+				},
+				{
+					model,
+					getContextUsage: () => ({
+						tokens: 45_000,
+						contextWindow: 131_072,
+						percent: 34,
+					}),
+				},
+			) as { content: Array<{ type: string; text?: string }> } | undefined;
+			expect(r1).toBeUndefined();
+			expect(state.turnAddedTok).toBeGreaterThan(5_000);
+
+			// Deref > 32,768 B returns modified replacement with zero new spill files.
+			mock.emit(
+				"tool_call",
+				{
+					toolCallId: "d1",
+					input: { command: "cat /var/spool/cm-out/t0_prev.log" },
+				},
+				{ model },
+			);
+			const rDeref = mock.emit(
+				"tool_result",
+				{
+					toolCallId: "d1",
+					content: [{ type: "text", text: "D".repeat(35_000) }],
+				},
+				{ model },
+			) as { content: Array<{ type: string; text?: string }> } | undefined;
+			expect(rDeref).toBeDefined();
+			expect(
+				Buffer.byteLength(rDeref?.content[0]?.text ?? "", "utf8"),
+			).toBeLessThanOrEqual(32_768);
+			expect(readdirSync(dir).length).toBe(0);
+
+			// Aborted turn resets turnAddedTok cleanly.
+			mock.emit(
+				"turn_end",
+				{
+					outcome: "aborted",
+					message: { role: "assistant", stopReason: "aborted", content: [] },
+					toolResults: [],
+					entries: [],
+					continue: false,
+					context: { contextEntries: [] },
+				},
+				{ model },
+			);
+			expect(state.turnAddedTok).toBe(0);
+
+			// Mixed blocks stay in-place on spill.
+			mock.emit("turn_start", { turnIndex: 2 }, { model });
+			const img = { type: "image", mimeType: "image/png", data: "AAAA" };
+			const mixed = mock.emit(
+				"tool_result",
+				{
+					toolCallId: "mx1",
+					content: [
+						{ type: "text", text: "caption" },
+						img,
+						{ type: "text", text: "M".repeat(40_000) },
+					],
+				},
+				{ model },
+			) as { content: Array<{ type: string; text?: string }> } | undefined;
+			expect(mixed).toBeDefined();
+			expect(mixed?.content.map((b) => b.type)).toEqual([
+				"text",
+				"image",
+				"text",
+			]);
+			expect(mixed?.content[0]?.text).toBe("caption");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });

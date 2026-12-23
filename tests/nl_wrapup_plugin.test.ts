@@ -3,6 +3,7 @@ import {
 	evaluateNlWrapup,
 	NL_BUDGET_CUE,
 	NL_DEADLINE_CUE,
+	NL_LENGTH_CUE,
 	type NlWrapupState,
 } from "../src/engines/epoch.ts";
 
@@ -21,7 +22,8 @@ describe("generalized NL wrap-up recovery", () => {
 		});
 		expect(d1.triggered).toBe("budget");
 		expect(d1.continue).toBe(true);
-		expect(d1.entries[0]?.content).toBe(NL_BUDGET_CUE);
+		expect(d1.entries[0]?.content).toBe(NL_LENGTH_CUE);
+		expect(d1.entries[0]?.content).not.toBe(NL_BUDGET_CUE);
 		expect(d1.state.incidentRecoveries).toBe(1);
 
 		const d2 = evaluateNlWrapup({
@@ -129,5 +131,23 @@ describe("generalized NL wrap-up recovery", () => {
 		expect(after.triggered).toBe("none");
 		expect(after.continue).toBe(false);
 		expect(after.state.phase).toBe("HARD_STOP");
+	});
+
+	test("emits NL_LENGTH_CUE on length-truncated empty write/codemode tool calls", () => {
+		for (const name of ["write", "codemode"]) {
+			const res = evaluateNlWrapup({
+				state: { phase: "ACTIVE", incidentRecoveries: 0 },
+				message: {
+					role: "assistant",
+					stopReason: "length",
+					content: [{ type: "toolCall", name, arguments: {} }],
+				},
+				nowMs: 2_000_000,
+			});
+			expect(res.triggered).toBe("budget");
+			expect(res.continue).toBe(true);
+			expect(res.entries[0]?.content).toBe(NL_LENGTH_CUE);
+			expect(res.entries[0]?.content).toContain("incremental_edit");
+		}
 	});
 });

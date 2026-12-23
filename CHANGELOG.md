@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Added
+
+- Non-recursive spill-dereference protection (`B_DEREF = 32,768`, `isSpillDerefCommand`, `sliceDerefView`) preventing nested spill files when reading or filtering existing spill pointers; added `modified: boolean` to `AdmitToolOutput` and `AdmitMixedToolOutput`.
+- Intra-turn occupancy state machine (`lastPromptTok`, `turnAddedTok`, `turnStartUsageTok`) and `reconstructBranchTokens` in `ctx_snr_plugin.ts` for accurate mid-turn admission and `session_start` resume/fork/reload initialization.
+- `extractConfirmedWrites` (Definition-A `delete`-then-`add` recency over both direct paired `write`/`edit` tool results and `nestedCalls.calls`), `isBoilerplateOrMalformedUrl`, `pruneAnchorToCharLimit`, and `NL_LENGTH_CUE` (exported `isTruncatedOrEmptyToolCall`) in `epoch.ts`.
+- Optional `flat` and `sessionStartMs` fields on `RuntimeConfigInput` / `RuntimeConfig`.
+
+### Changed
+
+- Calibrated `B_0` from `16,384` to `26,624` bytes (`26 KiB`) so low-pressure deployments preserve `>= 16,384 B` worst-case inline disassembly budgets at `(u=0.35, h=0.35, W=131,072, p=0.35)`.
+- Updated `evaluateNlWrapup` to emit `NL_LENGTH_CUE` when `stopReason === "length"` truncates a tool call (keeping `NL_BUDGET_CUE` for non-length empty tool calls).
+- Updated `pruneAnchorToCharLimit` drop order to `mentioned_addrs_urls -> verified_addrs_urls -> failed_cmds -> compacted_ptrs -> files_written` down to `0` items.
+
 ### Fixed
 
 - Classify `codemode` errors by the authoritative final `Script error:\n<cause>` block (requiring `<cause>` to start with `Script timed out`) before falling back to standalone diagnostic lines, so ordinary script exceptions whose stdout quotes `"Script timed out"` are never mislabeled as timeouts (Audit5 S1).

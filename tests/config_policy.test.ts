@@ -50,9 +50,27 @@ describe("ctx_policy", () => {
 			cost: { input: 0, cacheRead: 0 },
 			pressure: 0.5,
 		});
+		expect(B_0).toBe(26_624);
 		expect(localZero.kappa).toBe(0);
 		expect(localZero.uHigh).toBeCloseTo(0.65, 6);
 		expect(localZero.bMax).toBe(B_0);
+
+		const lowPressLocal = deriveCtxPolicy({
+			contextWindow: W_REF,
+			cost: { input: 0, cacheRead: 0 },
+			pressure: 0.35,
+		});
+		expect(lowPressLocal.bMax).toBe(29_020);
+		expect(lowPressLocal.u0).toBeCloseTo(0.6625, 6);
+		expect(lowPressLocal.uHigh).toBeCloseTo(0.674, 6);
+		expect(Math.round(lowPressLocal.uHigh * W_REF)).toBe(88_343);
+		const lowPressK09 = deriveCtxPolicy({
+			contextWindow: W_REF,
+			cost: { input: 1, cacheRead: 0.1 },
+			pressure: 0.35,
+		});
+		expect(lowPressK09.uHigh).toBeCloseTo(0.674 + 0.08 * 0.9, 6);
+		expect(Math.round(lowPressK09.uHigh * W_REF)).toBe(97_780);
 
 		const negCost = deriveCtxPolicy({
 			contextWindow: 1_000_000,

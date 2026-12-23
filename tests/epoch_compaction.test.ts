@@ -5,8 +5,11 @@ import path from "node:path";
 import {
 	type AssistantContentBlockLike,
 	buildStateAnchor,
+	extractConfirmedWrites,
+	isBoilerplateOrMalformedUrl,
 	type ProjectedEntryLike,
 	planTurnBoundary,
+	pruneAnchorToCharLimit,
 	rankEvictionCandidates,
 	STATE_ANCHOR_MAX_TOK,
 	scoreRetentionUtility,
@@ -267,5 +270,164 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 		} finally {
 			rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+
+	test("Definition-A nestedCalls extraction, delete-then-add recency, boilerplate URL filter, and trim-to-0 drop order", () => {
+		const entries: ProjectedEntryLike[] = [
+			{
+				sourceEntry: { id: "a_cm", type: "message" },
+				messages: [
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: "cm_1",
+								name: "codemode",
+								arguments: { code: "await tools.write({});" },
+							},
+						],
+					},
+				],
+			},
+			{
+				sourceEntry: { id: "tr_cm", type: "message" },
+				messages: [
+					{
+						role: "toolResult",
+						toolCallId: "cm_1",
+						toolName: "codemode",
+						isError: false,
+						content: [
+							{
+								type: "text",
+								text: "ok https://pip.pypa.io/en/stable/ https://index.crates.io/ab",
+							},
+						],
+						nestedCalls: {
+							complete: true,
+							calls: [
+								{
+									id: "cm_1/1",
+									name: "write",
+									status: "ok",
+									arguments: { path: "/work/a.py", content: "v1" },
+								},
+								{
+									id: "cm_1/2",
+									name: "write",
+									status: "ok",
+									arguments: { path: "/work/b.py", content: "v1" },
+								},
+								{
+									id: "cm_1/3",
+									name: "write",
+									status: "ok",
+									arguments: { content: "truncated-missing-path" },
+								},
+								{
+									id: "cm_1/4",
+									name: "edit",
+									status: "error",
+									arguments: { path: "/work/bad.py" },
+								},
+								{
+									id: "cm_1/5",
+									name: "bash",
+									status: "unfinished",
+									arguments: { command: "sleep_hang" },
+								},
+								{
+									id: "cm_1/6",
+									name: "bash",
+									status: "error",
+									arguments: { command: "python3   /work/fail.py" },
+								},
+								{
+									id: "cm_1/7",
+									name: "edit",
+									status: "ok",
+									arguments: { path: "/work/a.py" },
+								},
+							],
+						},
+					},
+				],
+			},
+		];
+
+		const confirmed = extractConfirmedWrites(entries);
+		expect(confirmed.filesWritten).toEqual(["/work/b.py", "/work/a.py"]);
+		expect(confirmed.failedCmds).toEqual([
+			"edit /work/bad.py",
+			"python3 /work/fail.py",
+		]);
+		expect(isBoilerplateOrMalformedUrl("https://pip.pypa.io/warnings")).toBe(
+			true,
+		);
+		expect(isBoilerplateOrMalformedUrl("https://index.crates.io/")).toBe(true);
+		expect(isBoilerplateOrMalformedUrl("https://json-schema.org/draft")).toBe(
+			true,
+		);
+		expect(isBoilerplateOrMalformedUrl("https://foo.sourceforge.net/bar")).toBe(
+			true,
+		);
+		expect(
+			isBoilerplateOrMalformedUrl(
+				"https://github.com/rust-lang/crates.io-index",
+			),
+		).toBe(true);
+		expect(isBoilerplateOrMalformedUrl('https://example.org/"bad')).toBe(true);
+		expect(isBoilerplateOrMalformedUrl("https://example.org/valid")).toBe(
+			false,
+		);
+
+		const anchor = buildStateAnchor({
+			epoch: 1,
+			entries,
+			compactedPtrs: [],
+			rhoHat: 0.5,
+		});
+		expect(anchor.files_written).toEqual(["/work/b.py", "/work/a.py"]);
+		expect(anchor.failed_cmds).toEqual([
+			"edit /work/bad.py",
+			"python3 /work/fail.py",
+		]);
+		expect(anchor.verified_addrs_urls).toEqual([]);
+		expect(anchor.mentioned_addrs_urls ?? []).not.toContain(
+			"https://pip.pypa.io/en/stable/",
+		);
+
+		// Drop order: mentioned -> verified -> failed_cmds -> compacted_ptrs -> files_written down to 0.
+		const bigAnchor = pruneAnchorToCharLimit(
+			{
+				epoch: 2,
+				files_written: [`/${"p".repeat(120)}.py`, `/${"q".repeat(120)}.py`],
+				verified_addrs_urls: ["https://example.org/v1"],
+				mentioned_addrs_urls: ["https://example.org/m1"],
+				failed_cmds: ["cmd_err_1"],
+				compacted_ptrs: ["/var/spool/cm-out/t1_a.log"],
+			},
+			280,
+		);
+		expect(JSON.stringify(bigAnchor).length).toBeLessThanOrEqual(280);
+		expect(bigAnchor.mentioned_addrs_urls).toBeUndefined();
+		expect(bigAnchor.verified_addrs_urls).toEqual([]);
+		expect(bigAnchor.failed_cmds).toEqual([]);
+		expect(bigAnchor.compacted_ptrs).toEqual([]);
+		expect(bigAnchor.files_written).toEqual([`/${"q".repeat(120)}.py`]);
+
+		const zeroed = pruneAnchorToCharLimit(
+			{
+				epoch: 3,
+				files_written: [`/${"x".repeat(400)}.py`, `/${"y".repeat(400)}.py`],
+				verified_addrs_urls: [],
+				failed_cmds: [],
+				compacted_ptrs: [],
+			},
+			200,
+		);
+		expect(JSON.stringify(zeroed).length).toBeLessThanOrEqual(200);
+		expect(zeroed.files_written).toEqual([]);
 	});
 });

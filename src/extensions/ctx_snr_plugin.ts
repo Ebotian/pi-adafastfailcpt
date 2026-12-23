@@ -35,6 +35,7 @@ export interface PiExtensionContextLike {
 	readonly mode?: string;
 	readonly sessionManager?: {
 		readonly getSessionId?: () => string | undefined;
+		readonly getBranch?: () => readonly unknown[];
 	};
 	readonly getContextUsage?: () =>
 		| {
@@ -111,6 +112,9 @@ export interface CtxPluginState {
 	telemetryState: TelemetryState | undefined;
 	nlState: NlWrapupState;
 	prevPromptTok: number;
+	lastPromptTok: number;
+	turnAddedTok: number;
+	turnStartUsageTok: number;
 	pendingDeltaChars: number;
 	accChars: number;
 	telemetryBaselineValid: boolean;
@@ -214,6 +218,97 @@ export function readModelContext(
 	};
 }
 
+export function reconstructBranchTokens(
+	branch: readonly unknown[] | undefined,
+	rhoHat = 0.42,
+): number {
+	if (!Array.isArray(branch) || branch.length === 0) return 0;
+	const editsByTarget = new Map<
+		string,
+		readonly Record<string, unknown>[] | null
+	>();
+	for (const raw of branch) {
+		if (typeof raw !== "object" || raw === null) continue;
+		const e = raw as {
+			readonly type?: unknown;
+			readonly targetId?: unknown;
+			readonly replacement?: { readonly content?: unknown } | null;
+		};
+		if (e.type === "context_edit" && typeof e.targetId === "string") {
+			if (e.replacement === null) {
+				editsByTarget.set(e.targetId, null);
+			} else if (
+				e.replacement &&
+				typeof e.replacement === "object" &&
+				Array.isArray(e.replacement.content)
+			) {
+				editsByTarget.set(
+					e.targetId,
+					e.replacement.content as readonly Record<string, unknown>[],
+				);
+			}
+		}
+	}
+	let total = 0;
+	for (const raw of branch) {
+		if (typeof raw !== "object" || raw === null) continue;
+		const e = raw as {
+			readonly id?: unknown;
+			readonly type?: unknown;
+			readonly content?: unknown;
+			readonly message?: {
+				readonly role?: unknown;
+				readonly content?: unknown;
+			};
+		};
+		const id = typeof e.id === "string" ? e.id : "";
+		if (e.type === "custom_message" && typeof e.content === "string") {
+			total += estimateMessageTokens(
+				{ role: "custom", content: e.content },
+				rhoHat,
+			);
+			continue;
+		}
+		if (e.type !== "message" || !e.message || typeof e.message !== "object") {
+			continue;
+		}
+		const role = typeof e.message.role === "string" ? e.message.role : "";
+		if (id && editsByTarget.has(id)) {
+			const repl = editsByTarget.get(id);
+			if (repl === null) continue;
+			total += estimateMessageTokens(
+				{
+					role,
+					content: repl as unknown as readonly {
+						readonly type: string;
+						readonly text?: string;
+						readonly thinking?: string;
+						readonly [key: string]: unknown;
+					}[],
+				},
+				rhoHat,
+			);
+			continue;
+		}
+		total += estimateMessageTokens(
+			{
+				role,
+				content: e.message.content as
+					| string
+					| readonly {
+							readonly type: string;
+							readonly text?: string;
+							readonly thinking?: string;
+							readonly [key: string]: unknown;
+					  }[]
+					| undefined,
+			},
+			rhoHat,
+		);
+	}
+	return total;
+}
+
 export function handleToolResult(
 	event: PiToolResultEventLike,
 	ctx: PiExtensionContextLike | undefined,
@@ -245,21 +340,34 @@ export function handleToolResult(
 			...(state.config.displaySpillDir
 				? { displaySpillDir: state.config.displaySpillDir }
 				: {}),
+			flat: state.config.flat,
+			...(state.config.sessionStartMs !== undefined
+				? { sessionStartMs: state.config.sessionStartMs }
+				: {}),
 			extraAnchorPatterns: state.config.extraAnchorPatterns,
 			forcePruneThinking: state.config.forcePruneThinking,
 		});
 	}
 
 	const usageTokens = ctx?.getContextUsage?.()?.tokens;
-	const estTok =
-		typeof usageTokens === "number" && Number.isFinite(usageTokens)
-			? usageTokens
-			: state.prevPromptTok;
+	const hasLiveUsage =
+		typeof usageTokens === "number" &&
+		Number.isFinite(usageTokens) &&
+		usageTokens > 0;
+	const baseTok = hasLiveUsage
+		? Math.max(usageTokens, state.lastPromptTok)
+		: state.lastPromptTok;
+	const usageAdvance =
+		hasLiveUsage && usageTokens > state.turnStartUsageTok
+			? usageTokens - state.turnStartUsageTok
+			: 0;
+	const estTok = baseTok + Math.max(0, state.turnAddedTok - usageAdvance);
 	const occupancy =
 		state.config.ctx.contextWindow > 0
 			? Math.min(1, Math.max(0, estTok / state.config.ctx.contextWindow))
 			: 0;
 
+	const rhoForEst = state.telemetryState?.rhoHat ?? 0.42;
 	const sessionId = resolveSessionId(ctx, state);
 	const rawStructured = event.structuredContent;
 	const exitCode =
@@ -285,9 +393,23 @@ export function handleToolResult(
 			...(state.config.displaySpillDir
 				? { displayDir: state.config.displaySpillDir }
 				: {}),
+			...(state.config.flat ? { flat: true } : {}),
 			extraAnchorPatterns: state.config.extraAnchorPatterns,
 		});
-		if (!mixed.spilled) return undefined;
+		const finalBlocks = mixed.modified ? mixed.blocks : event.content;
+		state.turnAddedTok += estimateMessageTokens(
+			{
+				role: "toolResult",
+				content: finalBlocks as unknown as readonly {
+					readonly type: string;
+					readonly text?: string;
+					readonly thinking?: string;
+					readonly [key: string]: unknown;
+				}[],
+			},
+			rhoForEst,
+		);
+		if (!mixed.modified) return undefined;
 		return {
 			content: mixed.blocks,
 			...(event.details !== undefined ? { details: event.details } : {}),
@@ -316,9 +438,14 @@ export function handleToolResult(
 		...(state.config.displaySpillDir
 			? { displayDir: state.config.displaySpillDir }
 			: {}),
+		...(state.config.flat ? { flat: true } : {}),
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 	});
-	if (!admitted.spilled) return undefined;
+	state.turnAddedTok += estimateMessageTokens(
+		{ role: "toolResult", content: [{ type: "text", text: admitted.text }] },
+		rhoForEst,
+	);
+	if (!admitted.modified) return undefined;
 
 	const nextStructured =
 		rawStructured && typeof rawStructured.output === "string"
@@ -355,6 +482,7 @@ export function handleTurnEnd(
 		state.telemetryBaselineValid = false;
 		state.pendingDeltaChars = 0;
 		state.accChars = 0;
+		state.turnAddedTok = 0;
 		state.prevContextEntriesCount = ctxEntriesCount;
 		return undefined;
 	}
@@ -426,6 +554,7 @@ export function handleTurnEnd(
 		...(state.config.displaySpillDir
 			? { displayDir: state.config.displaySpillDir }
 			: {}),
+		...(state.config.flat ? { flat: true } : {}),
 		sessionId,
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 		willContinue,
@@ -439,7 +568,20 @@ export function handleTurnEnd(
 			event.message.content.some(
 				(b) => b.type === "image" || b.type === "audio",
 			));
+	const wrapupTok = plan.wrapupDecision.entries.reduce(
+		(s, e) => s + Math.ceil(e.content.length * rhoForEst),
+		0,
+	);
 	state.prevPromptTok = promptTok + outputTok;
+	state.lastPromptTok = Math.max(
+		0,
+		(promptTok > 0 ? promptTok + outputTok : state.lastPromptTok) +
+			turnToolTok -
+			(plan.compactionPlan.triggered ? plan.compactionPlan.reclaimedTok : 0) +
+			wrapupTok,
+	);
+	state.turnAddedTok = 0;
+	state.turnStartUsageTok = state.lastPromptTok;
 	state.prevContextEntriesCount = ctxEntriesCount;
 	const cleanContinuation =
 		!hadQueuedInput &&
@@ -464,6 +606,10 @@ export function handleTurnEnd(
 		...(state.config.spillDir ? { spillDir: state.config.spillDir } : {}),
 		...(state.config.displaySpillDir
 			? { displaySpillDir: state.config.displaySpillDir }
+			: {}),
+		flat: state.config.flat,
+		...(state.config.sessionStartMs !== undefined
+			? { sessionStartMs: state.config.sessionStartMs }
 			: {}),
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 		forcePruneThinking: state.config.forcePruneThinking,
@@ -515,13 +661,16 @@ export function ctxSnrPlugin(
 	const state: CtxPluginState = {
 		turnIndex: 0,
 		epoch: 0,
-		sessionStartMs: Date.now(),
+		sessionStartMs: initialConfig?.sessionStartMs ?? Date.now(),
 		sessionId: makeInstanceSessionId(),
 		currentModel: initialConfig?.model,
 		config: buildConfig(initialConfig?.model, initialConfig),
 		telemetryState: undefined,
 		nlState: { phase: "ACTIVE", incidentRecoveries: 0 },
 		prevPromptTok: 0,
+		lastPromptTok: 0,
+		turnAddedTok: 0,
+		turnStartUsageTok: 0,
 		pendingDeltaChars: 0,
 		accChars: 0,
 		telemetryBaselineValid: false,
@@ -548,12 +697,24 @@ export function ctxSnrPlugin(
 	pi.on("session_start", (_event, ctx) => {
 		state.turnIndex = 0;
 		state.epoch = 0;
-		state.sessionStartMs = Date.now();
+		state.currentModel = readModelContext(ctx, initialConfig?.model);
+		state.config = buildConfig(state.currentModel, initialConfig);
+		state.sessionStartMs = state.config.sessionStartMs ?? Date.now();
 		state.sessionId = makeInstanceSessionId();
 		resolveSessionId(ctx, state);
 		state.telemetryState = undefined;
 		state.nlState = { phase: "ACTIVE", incidentRecoveries: 0 };
-		state.prevPromptTok = 0;
+		const usageStart = ctx?.getContextUsage?.()?.tokens;
+		const initTok =
+			typeof usageStart === "number" &&
+			Number.isFinite(usageStart) &&
+			usageStart > 0
+				? usageStart
+				: reconstructBranchTokens(ctx?.sessionManager?.getBranch?.(), 0.42);
+		state.prevPromptTok = initTok;
+		state.lastPromptTok = initTok;
+		state.turnStartUsageTok = initTok;
+		state.turnAddedTok = 0;
 		state.pendingDeltaChars = 0;
 		state.accChars = 0;
 		state.telemetryBaselineValid = false;
@@ -561,8 +722,6 @@ export function ctxSnrPlugin(
 		state.pendingInputForNextBoundary = false;
 		state.prevContextEntriesCount = 0;
 		state.cmdSigByCallId.clear();
-		state.currentModel = readModelContext(ctx, initialConfig?.model);
-		state.config = buildConfig(state.currentModel, initialConfig);
 		persistState("session_start");
 	});
 
@@ -580,6 +739,14 @@ export function ctxSnrPlugin(
 					: {}),
 			...(state.config.displaySpillDir
 				? { displaySpillDir: state.config.displaySpillDir }
+				: {}),
+			flat: initialConfig?.flat ?? state.config.flat,
+			...((initialConfig?.sessionStartMs ?? state.config.sessionStartMs) !==
+			undefined
+				? {
+						sessionStartMs:
+							initialConfig?.sessionStartMs ?? state.config.sessionStartMs,
+					}
 				: {}),
 			extraAnchorPatterns: state.config.extraAnchorPatterns,
 			...(initialConfig?.forcePruneThinking !== undefined
@@ -618,6 +785,12 @@ export function ctxSnrPlugin(
 		const ev = event as { turnIndex?: number };
 		state.turnIndex = ev.turnIndex ?? state.turnIndex;
 		state.inTurn = true;
+		state.turnAddedTok = 0;
+		const usageNow = ctx?.getContextUsage?.()?.tokens;
+		state.turnStartUsageTok =
+			typeof usageNow === "number" && Number.isFinite(usageNow) && usageNow > 0
+				? usageNow
+				: state.lastPromptTok;
 		refreshLiveFlags(readModelContext(ctx, state.currentModel));
 	});
 

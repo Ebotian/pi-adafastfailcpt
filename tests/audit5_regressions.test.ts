@@ -91,7 +91,7 @@ describe("audit5 fixes (S1-S6)", () => {
 				"ctx-spill-dir": dir,
 				"ff-max-codemode-ms": "60000",
 			});
-			const model = { contextWindow: 8192 };
+			const model = { contextWindow: 3072 };
 			ctxSnrPlugin(mock.api, { model, spillDir: dir });
 			await failFastPlugin(mock.api, { spillDir: dir });
 			mock.emit("session_start", {}, { model });
@@ -179,7 +179,7 @@ describe("audit5 fixes (S1-S6)", () => {
 	test("S3: admitMixedToolBlocks keeps mixed text+image blocks within budget across both short and 380+-byte spillDir paths", () => {
 		const dir = mkdtempSync(path.join(os.tmpdir(), "ada-a5-s3-"));
 		try {
-			const model = { contextWindow: 8192 };
+			const model = { contextWindow: 3072 };
 			const policy = resolveRuntimeConfig({ model }).ctx;
 			const img = { type: "image", mimeType: "image/png", data: PNG_1X1 };
 			const blocks = Array.from({ length: 15 }, (_, i) => [
@@ -296,7 +296,7 @@ describe("audit5 fixes (S1-S6)", () => {
 				"ctx-spill-dir": dir,
 				"ff-max-codemode-ms": "60000",
 			});
-			const smallModel = { contextWindow: 8192 };
+			const smallModel = { contextWindow: 3072 };
 			ctxSnrPlugin(mock.api, { model: smallModel, spillDir: dir });
 			await failFastPlugin(mock.api, { spillDir: dir });
 			mock.emit("session_start", {}, { model: smallModel });

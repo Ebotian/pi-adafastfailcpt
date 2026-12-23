@@ -32,6 +32,8 @@ export const NL_WRAPUP_OFFSET_SEC = 90;
 export const NL_MAX_RECOVERIES_PER_INCIDENT = 1;
 export const NL_BUDGET_CUE =
 	"output_budget=0; action=conclude_concisely_or_emit_minimal_tool";
+export const NL_LENGTH_CUE =
+	"output_token_limit_reached; action=use_incremental_edit_or_chunked_write_instead_of_rewriting_full_file";
 export const NL_DEADLINE_CUE =
 	"session_time_remaining<=90s; action=submit_best_result_and_conclude";
 
@@ -70,6 +72,10 @@ export interface SessionMessageLike {
 	readonly toolCallId?: string;
 	readonly toolName?: string;
 	readonly content?: string | readonly AssistantContentBlockLike[];
+	readonly nestedCalls?: {
+		readonly complete?: boolean;
+		readonly calls?: readonly unknown[];
+	};
 	readonly [key: string]: unknown;
 }
 
@@ -295,7 +301,9 @@ export function estimateMessageTokens(
 	return estimateMsgTokens(msg, rhoHat).total;
 }
 
-function isTruncatedOrEmptyToolCall(message: AssistantMessageLike): boolean {
+export function isTruncatedOrEmptyToolCall(
+	message: AssistantMessageLike,
+): boolean {
 	if (message.role !== "assistant") return false;
 	if (message.stopReason === "length") return true;
 	if (!Array.isArray(message.content)) return false;
@@ -533,6 +541,185 @@ function estimateBlocksTokens(
 	return total;
 }
 
+const BOILERPLATE_URL_HOSTS = new Set([
+	"pip.pypa.io",
+	"index.crates.io",
+	"json-schema.org",
+	"sourceforge.net",
+]);
+
+function touchRecency(set: Set<string>, value: string): void {
+	set.delete(value);
+	set.add(value);
+}
+
+function isMalformedUrlFragment(rawUrl: string): boolean {
+	if (!rawUrl || /['"`\r\n\\<>{}[\]]/.test(rawUrl)) {
+		return true;
+	}
+	try {
+		new URL(rawUrl);
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+export function isBoilerplateOrMalformedUrl(rawUrl: string): boolean {
+	if (isMalformedUrlFragment(rawUrl)) return true;
+	try {
+		const u = new URL(rawUrl);
+		const host = u.hostname.toLowerCase();
+		if (BOILERPLATE_URL_HOSTS.has(host) || host.endsWith(".sourceforge.net")) {
+			return true;
+		}
+		if (
+			host === "github.com" &&
+			u.pathname.startsWith("/rust-lang/crates.io-index")
+		) {
+			return true;
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+export function extractConfirmedWrites(
+	entries: readonly ProjectedEntryLike[],
+): { readonly filesWritten: string[]; readonly failedCmds: string[] } {
+	const filesWritten = new Set<string>();
+	const failedCmds = new Set<string>();
+	const cmdByCallId = new Map<string, string>();
+	const writePathByCallId = new Map<string, string>();
+	const toolMetaByCallId = new Map<string, string>();
+
+	for (const entry of entries) {
+		for (const msg of entry.messages) {
+			if (msg.role === "assistant" && Array.isArray(msg.content)) {
+				for (const block of msg.content) {
+					if (block.type !== "toolCall") continue;
+					const name = typeof block.name === "string" ? block.name : "";
+					const args = isPlainRecord(block.arguments) ? block.arguments : {};
+					const id = typeof block.id === "string" ? block.id : "";
+					if (id) {
+						writePathByCallId.delete(id);
+						cmdByCallId.delete(id);
+						toolMetaByCallId.delete(id);
+						toolMetaByCallId.set(id, name);
+					}
+					if (
+						(name === "write" || name === "edit") &&
+						typeof args.path === "string" &&
+						args.path.length > 0 &&
+						id
+					) {
+						writePathByCallId.set(id, args.path);
+						cmdByCallId.set(id, `${name} ${args.path}`.slice(0, 80));
+					}
+					if (name === "bash" && typeof args.command === "string" && id) {
+						cmdByCallId.set(
+							id,
+							args.command.replace(/\s+/g, " ").trim().slice(0, 80),
+						);
+					}
+				}
+			} else if (msg.role === "toolResult") {
+				const isError = msg.isError === true;
+				const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+				const callName = callId ? toolMetaByCallId.get(callId) : undefined;
+				if (isError) {
+					if (callId) {
+						const cmd = cmdByCallId.get(callId);
+						if (cmd) touchRecency(failedCmds, cmd);
+					}
+				} else if (callId) {
+					const writtenPath = writePathByCallId.get(callId);
+					const isWriteCall = callName === "write" || callName === "edit";
+					const isWriteResult =
+						!msg.toolName ||
+						msg.toolName === "write" ||
+						msg.toolName === "edit";
+					if (writtenPath && isWriteCall && isWriteResult) {
+						touchRecency(filesWritten, writtenPath);
+					}
+				}
+				const nested =
+					msg.nestedCalls ?? entry.sourceEntry.message?.nestedCalls;
+				if (nested && Array.isArray(nested.calls)) {
+					for (const item of nested.calls) {
+						if (!isPlainRecord(item)) continue;
+						const name = typeof item.name === "string" ? item.name : "";
+						const status = typeof item.status === "string" ? item.status : "";
+						const args = isPlainRecord(item.arguments) ? item.arguments : {};
+						if (status === "unfinished") continue;
+						if (
+							(name === "write" || name === "edit") &&
+							status === "ok" &&
+							typeof args.path === "string" &&
+							args.path.length > 0
+						) {
+							touchRecency(filesWritten, args.path);
+						} else if (status === "error") {
+							const errSig =
+								name === "bash" && typeof args.command === "string"
+									? args.command.replace(/\s+/g, " ").trim().slice(0, 80)
+									: (name === "write" || name === "edit") &&
+											typeof args.path === "string" &&
+											args.path.length > 0
+										? `${name} ${args.path}`.slice(0, 80)
+										: name.slice(0, 80);
+							if (errSig) touchRecency(failedCmds, errSig);
+						}
+					}
+				}
+				if (callId) {
+					writePathByCallId.delete(callId);
+					cmdByCallId.delete(callId);
+					toolMetaByCallId.delete(callId);
+				}
+			}
+		}
+	}
+
+	return {
+		filesWritten: [...filesWritten],
+		failedCmds: [...failedCmds],
+	};
+}
+
+export function pruneAnchorToCharLimit(
+	anchor: {
+		epoch: number;
+		files_written: string[];
+		verified_addrs_urls: string[];
+		mentioned_addrs_urls?: string[];
+		failed_cmds: string[];
+		compacted_ptrs: string[];
+	},
+	maxChars: number,
+): StateAnchor {
+	while (JSON.stringify(anchor).length > maxChars) {
+		if (anchor.mentioned_addrs_urls && anchor.mentioned_addrs_urls.length > 0) {
+			anchor.mentioned_addrs_urls.shift();
+			if (anchor.mentioned_addrs_urls.length === 0) {
+				delete anchor.mentioned_addrs_urls;
+			}
+		} else if (anchor.verified_addrs_urls.length > 0) {
+			anchor.verified_addrs_urls.shift();
+		} else if (anchor.failed_cmds.length > 0) {
+			anchor.failed_cmds.shift();
+		} else if (anchor.compacted_ptrs.length > 0) {
+			anchor.compacted_ptrs.shift();
+		} else if (anchor.files_written.length > 0) {
+			anchor.files_written.shift();
+		} else {
+			break;
+		}
+	}
+	return anchor;
+}
+
 export function buildStateAnchor(opts: {
 	readonly epoch: number;
 	readonly entries: readonly ProjectedEntryLike[];
@@ -549,13 +736,10 @@ export function buildStateAnchor(opts: {
 	const conservativeRho = Math.max(opts.rhoHat, 0.535);
 	const maxChars = Math.floor(maxTok / conservativeRho);
 
-	const filesWritten = new Set<string>();
+	const confirmed = extractConfirmedWrites(opts.entries);
 	const verifiedAddrsUrls = new Set<string>();
 	const mentionedAddrsUrls = new Set<string>();
-	const failedCmds = new Set<string>();
 	const ptrs = new Set<string>(opts.compactedPtrs);
-	const cmdByCallId = new Map<string, string>();
-	const writePathByCallId = new Map<string, string>();
 	const toolMetaByCallId = new Map<
 		string,
 		{
@@ -578,30 +762,15 @@ export function buildStateAnchor(opts: {
 						typeof args.command === "string" ? args.command : "";
 					const targetUrl = typeof args.url === "string" ? args.url.trim() : "";
 					if (id) {
-						// Reset any prior state for reused toolCallIds so old failed writes cannot leak.
-						writePathByCallId.delete(id);
-						cmdByCallId.delete(id);
+						// Reset any prior state for reused toolCallIds so old metadata cannot leak.
 						toolMetaByCallId.delete(id);
 						toolMetaByCallId.set(id, { name, command: rawCommand, targetUrl });
 					}
-					if (
-						(name === "write" || name === "edit") &&
-						typeof args.path === "string" &&
-						id
-					) {
-						// Preserve full path; if over budget, trimming drops the whole entry.
-						writePathByCallId.set(id, args.path);
-						cmdByCallId.set(id, `${name} ${args.path}`.slice(0, 80));
-					}
-					if (name === "bash" && typeof args.command === "string" && id) {
-						cmdByCallId.set(
-							id,
-							args.command.replace(/\s+/g, " ").trim().slice(0, 80),
-						);
-					}
 					if (typeof args.command === "string") {
 						for (const a of extractGenericAnchors(args.command, 4, extra)) {
-							if (a.startsWith("0x") || a.startsWith("http")) {
+							if (a.startsWith("0x")) {
+								mentionedAddrsUrls.add(a);
+							} else if (a.startsWith("http") && !isMalformedUrlFragment(a)) {
 								mentionedAddrsUrls.add(a);
 							}
 						}
@@ -628,36 +797,26 @@ export function buildStateAnchor(opts: {
 					}
 				}
 				if (isError) {
-					if (callId) {
-						const cmd = cmdByCallId.get(callId);
-						if (cmd) failedCmds.add(cmd);
-					}
 					const errAnchors = existing
 						? existing.anchors
 						: extractGenericAnchors(text, 4, extra);
 					for (const a of errAnchors) {
-						if (a.startsWith("0x") || a.startsWith("http")) {
+						if (a.startsWith("0x")) {
+							mentionedAddrsUrls.add(a);
+						} else if (a.startsWith("http") && !isMalformedUrlFragment(a)) {
 							mentionedAddrsUrls.add(a);
 						}
 					}
 				} else {
-					if (callId) {
-						const writtenPath = writePathByCallId.get(callId);
-						const isWriteCall = meta?.name === "write" || meta?.name === "edit";
-						const isWriteResult =
-							!msg.toolName ||
-							msg.toolName === "write" ||
-							msg.toolName === "edit";
-						if (writtenPath && isWriteCall && isWriteResult) {
-							filesWritten.add(writtenPath);
-						}
-					}
 					const resultAnchors = existing
 						? existing.anchors
 						: extractGenericAnchors(text, 4, extra);
 					const execOk = existing ? existing.exit_code === 0 : true;
 					for (const a of resultAnchors) {
 						if (a.startsWith("http")) {
+							if (isBoilerplateOrMalformedUrl(a)) {
+								continue;
+							}
 							if (execOk && isNetworkVerificationCall(meta, a)) {
 								verifiedAddrsUrls.add(a);
 							} else {
@@ -673,8 +832,6 @@ export function buildStateAnchor(opts: {
 					}
 				}
 				if (callId) {
-					writePathByCallId.delete(callId);
-					cmdByCallId.delete(callId);
 					toolMetaByCallId.delete(callId);
 				}
 			}
@@ -691,38 +848,16 @@ export function buildStateAnchor(opts: {
 		compacted_ptrs: string[];
 	} = {
 		epoch: opts.epoch,
-		files_written: [...filesWritten].slice(-8),
+		files_written: confirmed.filesWritten.slice(-8),
 		verified_addrs_urls: [...verifiedAddrsUrls].slice(-10),
 		...(mentionedSlice.length > 0
 			? { mentioned_addrs_urls: mentionedSlice }
 			: {}),
-		failed_cmds: [...failedCmds].slice(-5),
+		failed_cmds: confirmed.failedCmds.slice(-5),
 		compacted_ptrs: [...ptrs].slice(-8),
 	};
 
-	while (JSON.stringify(mutableAnchor).length > maxChars) {
-		if (
-			mutableAnchor.mentioned_addrs_urls &&
-			mutableAnchor.mentioned_addrs_urls.length > 0
-		) {
-			mutableAnchor.mentioned_addrs_urls.shift();
-			if (mutableAnchor.mentioned_addrs_urls.length === 0) {
-				delete mutableAnchor.mentioned_addrs_urls;
-			}
-		} else if (mutableAnchor.verified_addrs_urls.length > 0) {
-			mutableAnchor.verified_addrs_urls.shift();
-		} else if (mutableAnchor.failed_cmds.length > 0) {
-			mutableAnchor.failed_cmds.shift();
-		} else if (mutableAnchor.files_written.length > 0) {
-			mutableAnchor.files_written.shift();
-		} else if (mutableAnchor.compacted_ptrs.length > 0) {
-			mutableAnchor.compacted_ptrs.shift();
-		} else {
-			break;
-		}
-	}
-
-	return mutableAnchor;
+	return pruneAnchorToCharLimit(mutableAnchor, maxChars);
 }
 
 export function evaluateNlWrapup(opts: {
@@ -793,6 +928,8 @@ export function evaluateNlWrapup(opts: {
 
 	if (isTruncatedOrEmptyToolCall(opts.message)) {
 		if (opts.state.incidentRecoveries < maxRecoveries) {
+			const cue =
+				opts.message.stopReason === "length" ? NL_LENGTH_CUE : NL_BUDGET_CUE;
 			return {
 				state: {
 					...opts.state,
@@ -802,7 +939,7 @@ export function evaluateNlWrapup(opts: {
 					{
 						type: "custom_message",
 						customType: "nl-wrapup-budget",
-						content: NL_BUDGET_CUE,
+						content: cue,
 						display: false,
 					},
 				],

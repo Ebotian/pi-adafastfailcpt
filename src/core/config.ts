@@ -3,7 +3,7 @@
 
 export const W_REF = 131_072;
 export const B_MIN = 4_096;
-export const B_0 = 16_384;
+export const B_0 = 26_624;
 export const B_CAP = 65_536;
 
 export interface ModelCostMetadata {
@@ -71,6 +71,8 @@ export interface RuntimeConfigInput {
 	readonly hardCaps?: HardCaps;
 	readonly spillDir?: string;
 	readonly displaySpillDir?: string;
+	readonly flat?: boolean;
+	readonly sessionStartMs?: number;
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly forcePruneThinking?: boolean;
 }
@@ -84,6 +86,8 @@ export interface RuntimeConfig {
 	readonly hardCaps: HardCaps;
 	readonly spillDir: string | undefined;
 	readonly displaySpillDir: string | undefined;
+	readonly flat: boolean;
+	readonly sessionStartMs: number | undefined;
 	readonly extraAnchorPatterns: readonly RegExp[];
 	readonly forcePruneThinking: boolean;
 }
@@ -241,6 +245,8 @@ export function resolveRuntimeConfig(
 		hardCaps,
 		spillDir: input.spillDir?.trim() || undefined,
 		displaySpillDir: input.displaySpillDir?.trim() || undefined,
+		flat: input.flat === true,
+		sessionStartMs: sanitizePositiveFinite(input.sessionStartMs),
 		extraAnchorPatterns: input.extraAnchorPatterns
 			? [...input.extraAnchorPatterns]
 			: [],

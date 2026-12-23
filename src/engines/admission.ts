@@ -24,9 +24,112 @@ import {
 	resolveSpillPaths,
 } from "../core/spill.ts";
 
+export const B_DEREF = 32_768;
+
 const LOW_GZ_THRESHOLD = 0.25;
 const LOW_UNIQ_THRESHOLD = 0.45;
 const SLICE_SEP = "\n---slice---\n";
+const CM_OUT_PTR_RX = /[^\s"';|&<>)]*\/\.cm-out\/[^\s"';|&<>)]+\.(?:log|json)/g;
+const TRANSFORM_FILTER_BIN_RX =
+	/(?:^|[;&|]\s*|\s+)(?:rg|grep|egrep|fgrep|sed|awk|head|tail|cut|jq|python3?|bun|node)(?:\s|$)/i;
+
+function normalizeDirPrefix(dir?: string): string | null {
+	const trimmed = dir?.trim().replace(/\/+$/, "");
+	return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function stripQuotes(token: string): string {
+	return token.replace(/^["'`]+|["'`]+$/g, "");
+}
+
+function extractSpillDerefInfo(
+	cmdSig?: string,
+	displayDir?: string,
+	spillDir?: string,
+): { readonly sourcePtr: string; readonly isTransformed: boolean } | null {
+	const sig = cmdSig?.trim();
+	if (!sig) return null;
+
+	const prefixes = [
+		normalizeDirPrefix(displayDir),
+		normalizeDirPrefix(spillDir),
+	].filter((p): p is string => p !== null);
+
+	const matchesCandidate = (rawToken: string): string | null => {
+		const tok = stripQuotes(rawToken).replace(/[,;)]+$/, "");
+		if (!tok) return null;
+		for (const prefix of prefixes) {
+			if (tok.startsWith(`${prefix}/`)) return tok;
+		}
+		CM_OUT_PTR_RX.lastIndex = 0;
+		const m = CM_OUT_PTR_RX.exec(tok);
+		return m?.[0] ?? null;
+	};
+
+	const isPureOutputRedirect = (startIdx: number): boolean => {
+		const before = sig.slice(0, startIdx);
+		return /(?:^|[\s\d])>>?\s*["'`]?$/.test(before);
+	};
+
+	let sourcePtr: string | null = null;
+	const tokenRx = /(?:"[^"]*"|'[^']*'|\S+)/g;
+	for (const match of sig.matchAll(tokenRx)) {
+		const raw = match[0];
+		const idx = match.index ?? 0;
+		if (!raw || isPureOutputRedirect(idx)) continue;
+		const hit = matchesCandidate(raw);
+		if (hit) {
+			sourcePtr = hit;
+			break;
+		}
+	}
+	if (!sourcePtr) return null;
+
+	const strippedSig = stripQuotes(sig);
+	const isDirectReadPath = strippedSig === sourcePtr;
+	const hasPipe = sig.includes("|");
+	const escapedPtr = sourcePtr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const isDirectCat = new RegExp(
+		`^cat\\s+(?:--\\s+)?["']?${escapedPtr}["']?$`,
+	).test(sig);
+	const isTransformed =
+		!isDirectReadPath &&
+		!isDirectCat &&
+		(hasPipe || TRANSFORM_FILTER_BIN_RX.test(sig));
+
+	return { sourcePtr, isTransformed };
+}
+
+export function isSpillDerefCommand(
+	cmdSig?: string,
+	displayDir?: string,
+	spillDir?: string,
+): boolean {
+	return extractSpillDerefInfo(cmdSig, displayDir, spillDir) !== null;
+}
+
+export function sliceDerefView(opts: {
+	readonly rawText: string;
+	readonly rawBytes: number;
+	readonly sourcePtr: string;
+	readonly isTransformed: boolean;
+	readonly maxBytes?: number;
+}): string {
+	const cap =
+		opts.maxBytes !== undefined &&
+		Number.isFinite(opts.maxBytes) &&
+		opts.maxBytes > 0
+			? Math.trunc(opts.maxBytes)
+			: B_DEREF;
+	const banner = opts.isTransformed
+		? `\n...[deref_transformed_preview ${opts.rawBytes}B > ${cap}B: transformed command output (not raw file offsets) — narrow filter on ${opts.sourcePtr}]...\n`
+		: `\n...[deref_raw_slice ${opts.rawBytes}B > ${cap}B: read specific byte/line ranges from ${opts.sourcePtr}]...\n`;
+	const sliced = buildInlineDigest(opts.rawText, cap, banner, false);
+	if (Buffer.byteLength(sliced, "utf8") <= cap) {
+		return sliced;
+	}
+	return buildInlineDigest(sliced, cap, "\n...\n", false);
+}
 
 export interface AdmitToolInput {
 	readonly rawText: string;
@@ -49,6 +152,7 @@ export interface AdmitToolInput {
 
 export interface AdmitToolOutput {
 	readonly spilled: boolean;
+	readonly modified: boolean;
 	readonly folded: boolean;
 	readonly bypassed: boolean;
 	readonly text: string;
@@ -141,6 +245,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 	if (shouldBypassNested(input.parentToolCallId)) {
 		return {
 			spilled: false,
+			modified: false,
 			folded: false,
 			bypassed: true,
 			text: input.rawText,
@@ -155,9 +260,54 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 	}
 
 	const rawBuf = Buffer.from(input.rawText, "utf8");
+	const derefInfo = extractSpillDerefInfo(
+		input.cmdSig,
+		input.displayDir,
+		input.spillDir,
+	);
+	if (derefInfo) {
+		if (rawBuf.length <= B_DEREF) {
+			return {
+				spilled: false,
+				modified: false,
+				folded: false,
+				bypassed: false,
+				text: input.rawText,
+				ctxPtr: null,
+				writtenHostPath: null,
+				budgetBytes: B_DEREF,
+				effectiveEntropy: 1,
+				gzRatio: 1,
+				uniqLineRatio: 1,
+				kv_reprefill_tok: 0,
+			};
+		}
+		return {
+			spilled: false,
+			modified: true,
+			folded: false,
+			bypassed: false,
+			text: sliceDerefView({
+				rawText: input.rawText,
+				rawBytes: rawBuf.length,
+				sourcePtr: derefInfo.sourcePtr,
+				isTransformed: derefInfo.isTransformed,
+				maxBytes: B_DEREF,
+			}),
+			ctxPtr: null,
+			writtenHostPath: null,
+			budgetBytes: B_DEREF,
+			effectiveEntropy: 1,
+			gzRatio: 1,
+			uniqLineRatio: 1,
+			kv_reprefill_tok: 0,
+		};
+	}
+
 	if (rawBuf.length <= B_MIN) {
 		return {
 			spilled: false,
+			modified: false,
 			folded: false,
 			bypassed: false,
 			text: input.rawText,
@@ -183,6 +333,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 	if (rawBuf.length <= budgetBytes) {
 		return {
 			spilled: false,
+			modified: false,
 			folded: false,
 			bypassed: false,
 			text: input.rawText,
@@ -230,6 +381,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 	if (status === "failed") {
 		return {
 			spilled: false,
+			modified: false,
 			folded: false,
 			bypassed: false,
 			text: input.rawText,
@@ -253,6 +405,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 		removeSpillFile(writtenHostPath);
 		return {
 			spilled: false,
+			modified: false,
 			folded: false,
 			bypassed: false,
 			text: input.rawText,
@@ -285,6 +438,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 
 	return {
 		spilled: true,
+		modified: true,
 		folded: shouldFold,
 		bypassed: false,
 		text,
@@ -325,6 +479,7 @@ export interface AdmitMixedToolInput {
 
 export interface AdmitMixedToolOutput {
 	readonly spilled: boolean;
+	readonly modified: boolean;
 	readonly bypassed: boolean;
 	readonly spillFailed?: boolean;
 	readonly spillError?: string;
@@ -357,6 +512,7 @@ export function admitMixedToolBlocks(
 	if (shouldBypassNested(input.parentToolCallId)) {
 		return {
 			spilled: false,
+			modified: false,
 			bypassed: true,
 			blocks: input.blocks.map((b) => ({ ...b })),
 			writtenHostPaths: [],
@@ -424,9 +580,87 @@ export function admitMixedToolBlocks(
 		}
 	}
 
+	const derefInfo = extractSpillDerefInfo(
+		input.cmdSig,
+		input.displayDir,
+		input.spillDir,
+	);
+	if (derefInfo) {
+		if (runs.length === 0 || totalTextBytes <= B_DEREF) {
+			return {
+				spilled: false,
+				modified: false,
+				bypassed: false,
+				blocks: input.blocks.map((b) => ({ ...b })),
+				writtenHostPaths: [],
+				budgetBytes: B_DEREF,
+				kv_reprefill_tok: 0,
+			};
+		}
+		// Slice oversized text runs proportionally in-place without writing new spill files.
+		const replacementByRun = new Map<number, string>();
+		let remaining = B_DEREF;
+		const ordered = runs
+			.map((run, idx) => ({ run, idx }))
+			.sort((a, b) => a.run.rawBytes - b.run.rawBytes);
+		for (let k = 0; k < ordered.length; k += 1) {
+			const item = ordered[k];
+			if (!item) continue;
+			const share = Math.floor(remaining / (ordered.length - k));
+			if (item.run.rawBytes <= share) {
+				remaining -= item.run.rawBytes;
+			} else {
+				const sliced = sliceDerefView({
+					rawText: item.run.joinedText,
+					rawBytes: item.run.rawBytes,
+					sourcePtr: derefInfo.sourcePtr,
+					isTransformed: derefInfo.isTransformed,
+					maxBytes: Math.max(0, share),
+				});
+				replacementByRun.set(item.idx, sliced);
+				remaining -= Buffer.byteLength(sliced, "utf8");
+			}
+		}
+		const runByStart = new Map<number, { rIdx: number; run: TextRun }>();
+		for (let rIdx = 0; rIdx < runs.length; rIdx += 1) {
+			const run = runs[rIdx];
+			if (run) runByStart.set(run.startIdx, { rIdx, run });
+		}
+		const nextBlocks: Record<string, unknown>[] = [];
+		let cursor = 0;
+		while (cursor < input.blocks.length) {
+			const entry = runByStart.get(cursor);
+			if (entry) {
+				const replaced = replacementByRun.get(entry.rIdx);
+				if (replaced !== undefined) {
+					nextBlocks.push({ type: "text", text: replaced });
+				} else {
+					for (const orig of entry.run.blocks) {
+						nextBlocks.push({ ...orig });
+					}
+				}
+				cursor = entry.run.endIdx + 1;
+			} else {
+				const nonText = input.blocks[cursor];
+				if (nonText) nextBlocks.push({ ...nonText });
+				cursor += 1;
+			}
+		}
+		return {
+			spilled: false,
+			modified: replacementByRun.size > 0,
+			bypassed: false,
+			blocks: nextBlocks,
+			writtenHostPaths: [],
+			budgetBytes: B_DEREF,
+			kv_reprefill_tok: 0,
+		};
+	}
+
 	if (runs.length === 0 || totalTextBytes <= B_MIN) {
 		return {
 			spilled: false,
+			modified: false,
 			bypassed: false,
 			blocks: input.blocks.map((b) => ({ ...b })),
 			writtenHostPaths: [],
@@ -449,6 +683,7 @@ export function admitMixedToolBlocks(
 	if (totalTextBytes <= totalBudgetBytes) {
 		return {
 			spilled: false,
+			modified: false,
 			bypassed: false,
 			blocks: input.blocks.map((b) => ({ ...b })),
 			writtenHostPaths: [],
@@ -556,6 +791,7 @@ export function admitMixedToolBlocks(
 		resetAttempt();
 		return {
 			spilled: false,
+			modified: false,
 			bypassed: false,
 			spillFailed: true,
 			spillError: errMsg,
@@ -593,6 +829,7 @@ export function admitMixedToolBlocks(
 		if (spillRunIndices.length === 0) {
 			return {
 				spilled: false,
+				modified: false,
 				bypassed: false,
 				blocks: input.blocks.map((b) => ({ ...b })),
 				writtenHostPaths: [],
@@ -779,6 +1016,7 @@ export function admitMixedToolBlocks(
 
 	return {
 		spilled: true,
+		modified: true,
 		bypassed: false,
 		blocks: nextBlocks,
 		writtenHostPaths: createdFiles,

@@ -54,10 +54,13 @@ export {
 	admitMixedToolBlocks,
 	admitToolOutput,
 	assembleSpillView,
+	B_DEREF,
 	buildInlineDigest,
 	collectOutputAnchors,
 	computeAdmitBudget,
+	isSpillDerefCommand,
 	shouldBypassNested,
+	sliceDerefView,
 	type ToolContentBlockLike,
 } from "./engines/admission.ts";
 export {
@@ -72,9 +75,12 @@ export {
 	type EvictionCandidate,
 	estimateMessageTokens,
 	evaluateNlWrapup,
+	extractConfirmedWrites,
 	IMAGE_BLOCK_EST_TOK,
+	isTruncatedOrEmptyToolCall,
 	NL_BUDGET_CUE,
 	NL_DEADLINE_CUE,
+	NL_LENGTH_CUE,
 	NL_MAX_RECOVERIES_PER_INCIDENT,
 	NL_WRAPUP_OFFSET_SEC,
 	type NlBudgetPhase,
@@ -82,6 +88,7 @@ export {
 	type NlWrapupState,
 	type ProjectedEntryLike,
 	planTurnBoundary,
+	pruneAnchorToCharLimit,
 	type RankedEvictionCandidate,
 	rankEvictionCandidates,
 	type SessionMessageLike,
@@ -154,6 +161,7 @@ export {
 	type PiToolResultEventLike,
 	type PiTurnEndEventLike,
 	readModelContext,
+	reconstructBranchTokens,
 	registerCtxFlags,
 } from "./extensions/ctx_snr_plugin.ts";
 
