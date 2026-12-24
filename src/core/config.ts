@@ -1,6 +1,10 @@
 // L0: Continuous dimensionless knob normalization and model-metadata policy derivation.
 // Zero internal module imports.
 
+import { readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 export const W_REF = 131_072;
 export const B_MIN = 4_096;
 export const B_0 = 26_624;
@@ -82,6 +86,11 @@ export interface RuntimeConfigInput {
 	readonly assistMode?: AssistMode;
 	readonly experimentalFoldTruncatedThinking?: boolean;
 	readonly streamObserve?: boolean;
+}
+
+export interface UserPluginConfig extends RuntimeConfigInput {
+	readonly shellPath?: string;
+	readonly commandPrefix?: string;
 }
 
 export interface RuntimeConfig {
@@ -271,4 +280,145 @@ export function resolveRuntimeConfig(
 			input.experimentalFoldTruncatedThinking === true,
 		streamObserve: input.streamObserve === true,
 	};
+}
+
+function expandLeadingTilde(p: string): string {
+	if (p === "~") return os.homedir();
+	if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+	return p;
+}
+
+export function resolveUserConfigPath(
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+	const explicit = env.PI_ADAFASTFAILCPT_CONFIG?.trim();
+	if (explicit) {
+		const lowered = explicit.toLowerCase();
+		if (lowered === "none" || lowered === "off" || lowered === "false") {
+			return undefined;
+		}
+		return path.resolve(expandLeadingTilde(explicit));
+	}
+	const agentDir =
+		env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+	return path.join(expandLeadingTilde(agentDir), "pi-adafastfailcpt.json");
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseUserPluginConfig(raw: unknown): UserPluginConfig {
+	if (!isPlainRecord(raw)) return {};
+
+	let hardCaps: HardCaps | undefined;
+	if (isPlainRecord(raw.hardCaps)) {
+		const hc = raw.hardCaps;
+		const defaultBashSec =
+			typeof hc.defaultBashSec === "number"
+				? sanitizePositiveFinite(hc.defaultBashSec)
+				: undefined;
+		const maxBashSec =
+			typeof hc.maxBashSec === "number"
+				? sanitizePositiveFinite(hc.maxBashSec)
+				: undefined;
+		const sessionDeadlineSec =
+			typeof hc.sessionDeadlineSec === "number"
+				? sanitizePositiveFinite(hc.sessionDeadlineSec)
+				: undefined;
+		const maxCodemodeMs =
+			typeof hc.maxCodemodeMs === "number" &&
+			Number.isSafeInteger(hc.maxCodemodeMs) &&
+			hc.maxCodemodeMs >= 1 &&
+			hc.maxCodemodeMs <= 2_147_483_647
+				? hc.maxCodemodeMs
+				: undefined;
+		if (
+			defaultBashSec !== undefined ||
+			maxBashSec !== undefined ||
+			maxCodemodeMs !== undefined ||
+			sessionDeadlineSec !== undefined
+		) {
+			hardCaps = {
+				...(defaultBashSec !== undefined ? { defaultBashSec } : {}),
+				...(maxBashSec !== undefined ? { maxBashSec } : {}),
+				...(maxCodemodeMs !== undefined ? { maxCodemodeMs } : {}),
+				...(sessionDeadlineSec !== undefined ? { sessionDeadlineSec } : {}),
+			};
+		}
+	}
+
+	const pressure =
+		typeof raw.pressure === "number" && Number.isFinite(raw.pressure)
+			? clampUnit(raw.pressure)
+			: undefined;
+	const strictness =
+		typeof raw.strictness === "number" && Number.isFinite(raw.strictness)
+			? clampUnit(raw.strictness)
+			: undefined;
+	const assistMode =
+		raw.assistMode === "legacy" ||
+		raw.assistMode === "shadow" ||
+		raw.assistMode === "assist"
+			? raw.assistMode
+			: undefined;
+	const spillDir =
+		typeof raw.spillDir === "string" && raw.spillDir.trim().length > 0
+			? raw.spillDir.trim()
+			: undefined;
+	const displaySpillDir =
+		typeof raw.displaySpillDir === "string" &&
+		raw.displaySpillDir.trim().length > 0
+			? raw.displaySpillDir.trim()
+			: undefined;
+	const shellPath =
+		typeof raw.shellPath === "string" && raw.shellPath.trim().length > 0
+			? raw.shellPath.trim()
+			: undefined;
+	const commandPrefix =
+		typeof raw.commandPrefix === "string" ? raw.commandPrefix : undefined;
+
+	return {
+		...(pressure !== undefined ? { pressure } : {}),
+		...(strictness !== undefined ? { strictness } : {}),
+		...(hardCaps !== undefined ? { hardCaps } : {}),
+		...(spillDir !== undefined ? { spillDir } : {}),
+		...(displaySpillDir !== undefined ? { displaySpillDir } : {}),
+		...(typeof raw.flat === "boolean" ? { flat: raw.flat } : {}),
+		...(typeof raw.forcePruneThinking === "boolean"
+			? { forcePruneThinking: raw.forcePruneThinking }
+			: {}),
+		...(assistMode !== undefined ? { assistMode } : {}),
+		...(typeof raw.experimentalFoldTruncatedThinking === "boolean"
+			? {
+					experimentalFoldTruncatedThinking:
+						raw.experimentalFoldTruncatedThinking,
+				}
+			: {}),
+		...(typeof raw.streamObserve === "boolean"
+			? { streamObserve: raw.streamObserve }
+			: {}),
+		...(shellPath !== undefined ? { shellPath } : {}),
+		...(commandPrefix !== undefined ? { commandPrefix } : {}),
+	};
+}
+
+export function loadUserPluginConfig(
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): UserPluginConfig {
+	const cfgPath = resolveUserConfigPath(env);
+	if (!cfgPath) return {};
+	let text: string;
+	try {
+		text = readFileSync(cfgPath, "utf8");
+	} catch {
+		return {};
+	}
+	const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+	if (body.trim() === "") return {};
+	try {
+		return parseUserPluginConfig(JSON.parse(body));
+	} catch {
+		return {};
+	}
 }

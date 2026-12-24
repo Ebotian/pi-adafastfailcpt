@@ -56,6 +56,10 @@ In `~/.pi/agent/settings.json`, load only one extension if desired:
 | `fail_fast_plugin` | `--ff-max-bash-sec <sec>`    | unset                        | Optional deterministic wall-clock cap for bash calls    |
 | `fail_fast_plugin` | `--ff-max-codemode-ms <ms>`  | unset                        | Optional deterministic timeout cap for codemode scripts |
 
+### Persistent User Configuration (`pi-adafastfailcpt.json`)
+
+Standalone Pi sessions loading the package default entrypoints (`defaultCtxSnrPlugin` / `defaultFailFastPlugin`) also read optional declarative defaults from `${PI_CODING_AGENT_DIR:-~/.pi/agent}/pi-adafastfailcpt.json` (or `PI_ADAFASTFAILCPT_CONFIG`, set to `"none"`/`"off"` to disable). Precedence is `built-in defaults < pi-adafastfailcpt.json < CLI flags`. Programmatic callers (`ctxSnrPlugin(pi, opts)` / `failFastPlugin(pi, opts)`) remain isolated from user files.
+
 ## Architecture (Strict 6-Layer DAG)
 
 ```text

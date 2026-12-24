@@ -115,18 +115,23 @@ function runPiHostSmoke(nodeBin, piPkgDir, pkgDir, workDir, label) {
 	const ctxEntry = path.join(pkgDir, "src", "extensions", "ctx_snr_plugin.ts");
 	const ffEntry = path.join(pkgDir, "src", "extensions", "fail_fast_plugin.ts");
 	const hostCwd = path.join(workDir, `pi-cwd-${label}`);
+	const agentDir = path.join(workDir, `pi-agent-${label}`);
 	fs.mkdirSync(hostCwd, { recursive: true });
+	fs.mkdirSync(agentDir, { recursive: true });
 	const script = `
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 const loader = await import(${JSON.stringify(loaderUrl)});
 const entries = [${JSON.stringify(ctxEntry)}, ${JSON.stringify(ffEntry)}];
+// Keep runtime unpatched during loadExtensions so any load-time action method throws immediately.
 const runtime = typeof loader.createExtensionRuntime === "function" ? loader.createExtensionRuntime() : {};
 const persisted = [];
-runtime.appendEntry = (customType, data) => persisted.push({ customType, data });
 const res1 = await loader.loadExtensions(entries, ${JSON.stringify(hostCwd)}, undefined, runtime);
 assert.equal(res1.errors.length, 0, "load1 errors: " + JSON.stringify(res1.errors));
 assert.equal(res1.extensions.length, 2, "expected 2 extensions");
+runtime.appendEntry = (customType, data) => persisted.push({ customType, data });
 const ctxExt = res1.extensions.find((e) => e.resolvedPath.endsWith("ctx_snr_plugin.ts"));
 const ffExt = res1.extensions.find((e) => e.resolvedPath.endsWith("fail_fast_plugin.ts"));
 assert.ok(ctxExt, "ctx extension loaded");
@@ -149,6 +154,11 @@ for (const fn of ctxExt.handlers.get("session_start") ?? []) {
 for (const fn of ffExt.handlers.get("session_start") ?? []) {
 	await fn({}, fakeCtx);
 }
+assert.equal(
+	persisted.some((e) => e.customType === "pi-adafastfailcpt:ff-state" && e.data?.bashWrapped === true),
+	true,
+	"expected bashWrapped=true in ff-state",
+);
 for (const fn of ctxExt.handlers.get("tool_result") ?? []) {
 	await fn({ toolName: "bash", toolCallId: "tc1", content: [{ type: "text", text: "ok" }] }, fakeCtx);
 }
@@ -156,18 +166,40 @@ for (const fn of ffExt.handlers.get("user_bash") ?? []) {
 	const r = await fn({}, fakeCtx);
 	assert.ok(r && r.operations, "user_bash returns operations");
 }
-// Shutdown & reload cycle.
+// Shutdown & reload cycle with declarative pi-adafastfailcpt.json and unpatched runtime.
 for (const ext of res1.extensions) {
 	for (const fn of ext.handlers.get("session_shutdown") ?? []) {
 		await fn({}, fakeCtx);
 	}
 }
+fs.writeFileSync(
+	path.join(${JSON.stringify(agentDir)}, "pi-adafastfailcpt.json"),
+	JSON.stringify({
+		pressure: 0.35,
+		strictness: 0.9,
+		assistMode: "assist",
+		streamObserve: true,
+		experimentalFoldTruncatedThinking: false,
+		hardCaps: { defaultBashSec: 30, maxBashSec: 180, maxCodemodeMs: 240000 },
+	}),
+	"utf8",
+);
 if (typeof loader.clearExtensionCache === "function") {
 	loader.clearExtensionCache();
 }
-const res2 = await loader.loadExtensions(entries, ${JSON.stringify(hostCwd)}, undefined, runtime);
+const reloadRuntime = typeof loader.createExtensionRuntime === "function" ? loader.createExtensionRuntime() : {};
+const res2 = await loader.loadExtensions(entries, ${JSON.stringify(hostCwd)}, undefined, reloadRuntime);
 assert.equal(res2.errors.length, 0, "reload errors: " + JSON.stringify(res2.errors));
 assert.equal(res2.extensions.length, 2, "expected 2 extensions after reload");
+const ctxExt2 = res2.extensions.find((e) => e.resolvedPath.endsWith("ctx_snr_plugin.ts"));
+const ffExt2 = res2.extensions.find((e) => e.resolvedPath.endsWith("fail_fast_plugin.ts"));
+assert.equal(ctxExt2.flags.get("ctx-pressure")?.default, "0.35");
+assert.equal(ctxExt2.flags.get("ctx-assist-mode")?.default, "assist");
+assert.equal(ctxExt2.flags.get("ctx-stream-observe")?.default, true);
+assert.equal(ffExt2.flags.get("ff-strictness")?.default, "0.9");
+assert.equal(ffExt2.flags.get("ff-max-bash-sec")?.default, "180");
+assert.equal(ffExt2.flags.get("ff-max-codemode-ms")?.default, "240000");
+assert.ok(ffExt2.tools.has("bash"), "ff registers bash tool on reload");
 for (const ext of res2.extensions) {
 	for (const fn of ext.handlers.get("session_shutdown") ?? []) {
 		await fn({}, fakeCtx);
@@ -184,6 +216,11 @@ console.log(JSON.stringify({
 	const res = spawnSync(nodeBin, ["--input-type=module", "-e", script], {
 		cwd: hostCwd,
 		encoding: "utf8",
+		env: {
+			...process.env,
+			PI_CODING_AGENT_DIR: agentDir,
+			PI_ADAFASTFAILCPT_CONFIG: "",
+		},
 	});
 	assert.equal(
 		res.status,
@@ -343,10 +380,14 @@ export type _Api = ExtensionAPI;
 	samples += 1;
 
 	const piGlobal = discoverGlobalPiPkg();
-	assert.ok(piGlobal, "Global Pi 1.10.0 installation not found via `which pi`");
 	assert.ok(
-		piGlobal.version.startsWith("1.10."),
-		`expected Pi 1.10.x global host, got ${piGlobal.version}`,
+		piGlobal,
+		"Global Pi >= 1.10.0 installation not found via `which pi`",
+	);
+	const [gMaj = 0, gMin = 0] = piGlobal.version.split(".").map(Number);
+	assert.ok(
+		gMaj > 1 || (gMaj === 1 && gMin >= 10),
+		`expected Pi >= 1.10.0 global host, got ${piGlobal.version}`,
 	);
 	const host110 = runPiHostSmoke(
 		process.execPath,

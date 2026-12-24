@@ -5,6 +5,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,10 @@ import {
 	clampUnit,
 	deriveCtxPolicy,
 	deriveFailFastPolicy,
+	loadUserPluginConfig,
+	parseUserPluginConfig,
 	resolveRuntimeConfig,
+	resolveUserConfigPath,
 	sigmoid,
 	W_REF,
 } from "../src/core/config.ts";
@@ -291,5 +295,94 @@ describe("fail_fast_policy", () => {
 			maxCodemodeMs: 90_000,
 			sessionDeadlineSec: 1080,
 		});
+	});
+});
+
+describe("declarative user plugin config", () => {
+	test("resolves user config path from PI_ADAFASTFAILCPT_CONFIG and PI_CODING_AGENT_DIR", () => {
+		expect(
+			resolveUserConfigPath({ PI_ADAFASTFAILCPT_CONFIG: "none" }),
+		).toBeUndefined();
+		expect(
+			resolveUserConfigPath({ PI_ADAFASTFAILCPT_CONFIG: "off" }),
+		).toBeUndefined();
+		expect(
+			resolveUserConfigPath({
+				PI_CODING_AGENT_DIR: "/tmp/custom-agent-dir",
+			}),
+		).toBe("/tmp/custom-agent-dir/pi-adafastfailcpt.json");
+		expect(
+			resolveUserConfigPath({
+				PI_CODING_AGENT_DIR: "/tmp/ignored",
+				PI_ADAFASTFAILCPT_CONFIG: "/tmp/explicit-cfg.json",
+			}),
+		).toBe("/tmp/explicit-cfg.json");
+		expect(resolveUserConfigPath({})).toBe(
+			path.join(os.homedir(), ".pi", "agent", "pi-adafastfailcpt.json"),
+		);
+	});
+
+	test("parses valid fields, ignores unknown keys, and drops invalid bounds", () => {
+		const valid = parseUserPluginConfig({
+			pressure: 0.35,
+			strictness: 0.9,
+			assistMode: "assist",
+			streamObserve: true,
+			experimentalFoldTruncatedThinking: false,
+			hardCaps: {
+				defaultBashSec: 30,
+				maxBashSec: 180,
+				maxCodemodeMs: 240_000,
+			},
+			unknownExtraKey: "ignored",
+		});
+		expect(valid).toEqual({
+			pressure: 0.35,
+			strictness: 0.9,
+			assistMode: "assist",
+			streamObserve: true,
+			experimentalFoldTruncatedThinking: false,
+			hardCaps: {
+				defaultBashSec: 30,
+				maxBashSec: 180,
+				maxCodemodeMs: 240_000,
+			},
+		});
+
+		const bad = parseUserPluginConfig({
+			pressure: "NaN",
+			strictness: 2.5,
+			assistMode: "bogus",
+			streamObserve: "yes",
+			hardCaps: {
+				maxBashSec: -1,
+				maxCodemodeMs: 0,
+			},
+		});
+		expect(bad).toEqual({ strictness: 1 });
+	});
+
+	test("loadUserPluginConfig tolerates missing, BOM-prefixed, and malformed files", () => {
+		const tmpDir = mkdtempSync(path.join(os.tmpdir(), "pi-adafast-user-cfg-"));
+		try {
+			expect(loadUserPluginConfig({ PI_CODING_AGENT_DIR: tmpDir })).toEqual({});
+
+			const cfgFile = path.join(tmpDir, "pi-adafastfailcpt.json");
+			writeFileSync(
+				cfgFile,
+				'\uFEFF{"pressure":0.35,"strictness":0.9,"assistMode":"assist"}',
+				"utf8",
+			);
+			expect(loadUserPluginConfig({ PI_CODING_AGENT_DIR: tmpDir })).toEqual({
+				pressure: 0.35,
+				strictness: 0.9,
+				assistMode: "assist",
+			});
+
+			writeFileSync(cfgFile, "{not valid json", "utf8");
+			expect(loadUserPluginConfig({ PI_CODING_AGENT_DIR: tmpDir })).toEqual({});
+		} finally {
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

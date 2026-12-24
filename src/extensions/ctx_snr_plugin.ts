@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import {
 	type AssistMode,
+	loadUserPluginConfig,
 	type ModelMetadataLike,
 	type RuntimeConfig,
 	type RuntimeConfigInput,
@@ -2161,5 +2162,5 @@ export function ctxSnrPlugin(
 }
 
 export default function defaultCtxSnrPlugin(pi: PiExtensionApiLike): void {
-	ctxSnrPlugin(pi);
+	ctxSnrPlugin(pi, loadUserPluginConfig());
 }

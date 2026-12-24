@@ -10,6 +10,7 @@ import {
 	B_MIN,
 	clampUnit,
 	type HardCaps,
+	loadUserPluginConfig,
 	type ModelMetadataLike,
 	type RuntimeConfig,
 	type RuntimeConfigInput,
@@ -515,6 +516,8 @@ export async function failFastPlugin(
 	const sharedFamilyQuantiles = new Map<string, number>();
 	let lastQuantileSessionId = activeSessionId;
 	const activeLivenessByCmd = new Map<string, LivenessEvent>();
+	let bashWrapped = false;
+	let degradedReason: string | undefined;
 
 	pi.on("session_start", (_event, ctx) => {
 		currentTurnIndex = 0;
@@ -547,7 +550,13 @@ export async function failFastPlugin(
 			reason: "session_start",
 			strictness: cfg.strictness,
 			hardCaps: cfg.hardCaps,
+			bashWrapped,
 		});
+		if (degradedReason !== undefined) {
+			pi.appendEntry?.("pi-adafastfailcpt:ff-degraded", {
+				reason: degradedReason,
+			});
+		}
 	});
 
 	pi.on("model_select", (event, ctx) => {
@@ -570,7 +579,6 @@ export async function failFastPlugin(
 	}));
 
 	const piExports = await resolvePiBashExports(opts.piCodingAgent);
-	let bashWrapped = false;
 	if (piExports) {
 		let cachedShellPath: string | undefined;
 		let cachedOps: BashOperationsLike | undefined;
@@ -648,9 +656,7 @@ export async function failFastPlugin(
 		});
 		bashWrapped = true;
 	} else {
-		pi.appendEntry?.("pi-adafastfailcpt:ff-degraded", {
-			reason: "pi_coding_agent_unavailable",
-		});
+		degradedReason = "pi_coding_agent_unavailable";
 	}
 
 	return {
@@ -662,5 +668,5 @@ export async function failFastPlugin(
 export default async function defaultFailFastPlugin(
 	pi: PiFailFastApiLike,
 ): Promise<void> {
-	await failFastPlugin(pi);
+	await failFastPlugin(pi, loadUserPluginConfig());
 }
