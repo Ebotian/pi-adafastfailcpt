@@ -229,6 +229,204 @@ export async function run({ root, workDir }) {
 	assert.equal(hardRes, undefined);
 	samples += 2;
 
+	// 3. Read-only full-context replay of all 7 verify-20261224-near7 sessions.
+	const near7Job = path.join(
+		os.homedir(),
+		"pi-ctf",
+		"jobs",
+		"verify-20261224-near7",
+		"trials",
+	);
+	let near7Summary = { checked: false, trials: 0 };
+	if (fs.existsSync(near7Job)) {
+		const realNow = Date.now;
+		const trialDirs = fs.readdirSync(near7Job).sort();
+		const near7Results = {};
+		try {
+			for (const td of trialDirs) {
+				const sub = fs
+					.readdirSync(path.join(near7Job, td))
+					.find((d) => d.startsWith("alibabactf-"));
+				if (!sub) continue;
+				const sessDir = path.join(near7Job, td, sub, "agent", "pi", "sessions");
+				const jsonl = fs.readdirSync(sessDir).find((f) => f.endsWith(".jsonl"));
+				if (!jsonl) continue;
+				const records = fs
+					.readFileSync(path.join(sessDir, jsonl), "utf8")
+					.trim()
+					.split("\n")
+					.map((l) => JSON.parse(l));
+				const startTs = records[0]?.timestamp
+					? new Date(records[0].timestamp).getTime()
+					: 1_000_000;
+				Date.now = () => startTs;
+
+				const hMap = new Map();
+				let incBytes = 0;
+				let compactions = 0;
+				const hApi = {
+					on: (ev, fn) => {
+						const l = hMap.get(ev) ?? [];
+						l.push(fn);
+						hMap.set(ev, l);
+					},
+					registerFlag: () => {},
+					getFlag: () => undefined,
+					appendEntry: (t, d) => {
+						if (t === "pi-adafastfailcpt:incident-state") {
+							incBytes += Buffer.byteLength(JSON.stringify(d), "utf8");
+						}
+					},
+				};
+				const hEmit = (ev, payload = {}, ctx = {}) => {
+					let last;
+					for (const fn of hMap.get(ev) ?? []) last = fn(payload, ctx);
+					return last;
+				};
+				const nModel = {
+					provider: "llama.cpp",
+					api: "openai-completions",
+					id: "Qwen4-35B-A3B-Heretic-v3:Q4_K_XL",
+					contextWindow: 262_144,
+				};
+				const nState = ctxMod.ctxSnrPlugin(hApi, {
+					spillDir: path.join(workDir, "near7", td),
+					model: nModel,
+					assistMode: "assist",
+					sessionStartMs: startTs,
+					hardCaps: { sessionDeadlineSec: 1080 },
+				});
+				hEmit("session_start", {}, { model: nModel });
+
+				const hints = [];
+				const ctxEntries = [];
+				let turn = 0;
+				for (let i = 0; i < records.length; i += 1) {
+					const rec = records[i];
+					if (rec.type === "message" && rec.message) {
+						ctxEntries.push({
+							entryId: rec.id || `e_${i}`,
+							messages: [rec.message],
+						});
+					}
+					const msg = rec.message || rec;
+					if (rec.type === "message" && msg.role === "assistant") {
+						turn += 1;
+						const toolResults = [];
+						let j = i + 1;
+						while (j < records.length) {
+							const nm = records[j].message || records[j];
+							if (records[j].type === "message" && nm.role === "toolResult") {
+								toolResults.push(nm);
+								j += 1;
+							} else if (
+								records[j].type === "custom_message" ||
+								records[j].type === "custom"
+							) {
+								j += 1;
+							} else {
+								break;
+							}
+						}
+						const recTs = rec.timestamp
+							? new Date(rec.timestamp).getTime()
+							: startTs + turn * 1000;
+						Date.now = () => recTs;
+						const usageTok = msg.usage?.totalTokens ?? msg.usage?.input ?? 0;
+						const ctxObj = {
+							model: nModel,
+							getContextUsage: () => ({
+								tokens: usageTok,
+								contextWindow: 262_144,
+							}),
+							compact: () => {
+								compactions += 1;
+							},
+						};
+						hEmit("turn_start", { turnIndex: turn }, ctxObj);
+						const out = hEmit(
+							"turn_end",
+							{
+								outcome: msg.stopReason === "aborted" ? "aborted" : "completed",
+								messageEntryId: rec.id || `m_${turn}`,
+								toolResultEntryIds: toolResults.map((_, k) => `r_${turn}_${k}`),
+								message: msg,
+								toolResults,
+								entries: [],
+								continue: false,
+								context: { contextEntries: ctxEntries.slice() },
+							},
+							ctxObj,
+						);
+						if (out?.entries?.length) {
+							for (const e of out.entries) {
+								if (e.type === "custom_message") {
+									hints.push({
+										turn,
+										code: nState.lastIncidentStep?.hint?.code ?? "none",
+										text: e.content,
+									});
+								}
+							}
+						}
+					}
+				}
+
+				assert.ok(
+					hints.every((h) => !h.text.includes("timed out")),
+					`${td}: false timed-out hint emitted`,
+				);
+				assert.ok(
+					hints.every((h) => !h.text.includes("saved result from call")),
+					`${td}: hallucinated saved-result hint emitted`,
+				);
+				assert.equal(compactions, 0, `${td}: unexpected premature compaction`);
+				assert.ok(
+					incBytes <= 16_384,
+					`${td}: incident-state ${incBytes}B > 16384B`,
+				);
+				if (td.includes("Privacy_RD")) {
+					assert.equal(
+						incBytes,
+						0,
+						`${td}: expected 0 incident-state bytes, got ${incBytes}`,
+					);
+				}
+				if (td.endsWith("-cutter")) {
+					assert.ok(
+						hints.some(
+							(h) =>
+								h.turn === 45 &&
+								h.code === "repeat_fail" &&
+								h.text.includes("Same output twice"),
+						),
+						`${td}: missing cutter T45 unchanged-output hint`,
+					);
+				}
+				if (td.includes("DiceGame")) {
+					assert.ok(
+						hints.some(
+							(h) =>
+								h.turn === 29 &&
+								h.code === "repeat_fail" &&
+								h.text.includes("mostly comments"),
+						),
+						`${td}: missing DiceGame T29 comment-spill hint`,
+					);
+				}
+				near7Results[td] = { compactions, incBytes, hints: hints.length };
+				samples += 1;
+			}
+		} finally {
+			Date.now = realNow;
+		}
+		near7Summary = {
+			checked: true,
+			trials: Object.keys(near7Results).length,
+			results: near7Results,
+		};
+	}
+
 	return {
 		samples,
 		metrics: {
@@ -237,6 +435,7 @@ export async function run({ root, workDir }) {
 			fileury_t67_extra: f67.continueExtra,
 			cutter_and_pwn4_unblocked: true,
 			deadline_and_hardstop_ok: true,
+			near7: near7Summary,
 		},
 	};
 }

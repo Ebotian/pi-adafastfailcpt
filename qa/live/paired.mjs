@@ -454,10 +454,14 @@ export async function run({ root, workDir }) {
 			{ turnIndex: t },
 			{ model: costModel, sessionManager: memSm },
 		);
-		memHost.emit("turn_end", turnClasses[t % 4](t), {
-			model: costModel,
-			sessionManager: memSm,
-		});
+		memHost.emit(
+			"turn_end",
+			{ ...turnClasses[t % 4](t), messageEntryId: `uuid_turn_${t}` },
+			{
+				model: costModel,
+				sessionManager: memSm,
+			},
+		);
 	}
 	const heapDeltaBytes = process.memoryUsage().heapUsed - heapBefore;
 	const persistentBytes = memHost.appended.reduce((s, e) => s + e.bytes, 0);

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Disambiguated partial execution causes (`timeout`, `truncated`, `blocked`, `error`) in `incident.ts`, `hint.ts`, and `ctx_snr_plugin.ts`, and restricted `savedCallIndex` hints to strictly verified non-error, non-empty observations.
+- Trusted authoritative `reportedCtxTok` over hex-inflated character reconstruction in `epoch.ts`, and guarded non-emergency compaction inside the deadline window (only emergency pressure `>= 0.90` compacts near deadline).
+- Added normalized digest unchanged-output loop detection (`repeatKind: "unchanged"`) and `reasoning_budget=0` comment-spill stagnation detection (`repeatKind: "comment_spill"`, max streak 2) in `incident.ts`, `hint.ts`, and `ctx_snr_plugin.ts`.
+- Bounded `pi-adafastfailcpt:incident-state` persistence (`<= 12 KiB` hard cap, change-driven snapshots, `seenEventIds` capped to 4) while preserving reload fidelity including `commentSpillStreak`.
+- Extended `admission.ts` and `ctx_snr_plugin.ts` for Pi 1.10 empty `codemode` envelopes (`singleReadOnlyPassthrough`), `assist`-only `autoDetectErrorRange` mid-log error extraction, inner `timed_out` / `exit_code: 124` and `details.calls` error propagation, and double-spill prevention for existing `ctx_ptr` outputs.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
