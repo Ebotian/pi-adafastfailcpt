@@ -329,7 +329,7 @@ export async function run({ root, workDir }) {
 		spillDir: path.join(workDir, "tree"),
 		model: modelLocal,
 		assistMode: "assist",
-		experimentalFoldTruncatedThinking: true,
+		foldTruncatedThinking: true,
 	});
 	for (const fn of handlers.get("session_start") ?? []) {
 		fn({}, { model: modelLocal, sessionManager: smTree });

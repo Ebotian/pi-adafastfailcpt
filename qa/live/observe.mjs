@@ -13,10 +13,10 @@ export async function run({ root, workDir }) {
 
 	let samples = 0;
 
-	// 1. Default config keeps assistMode=legacy, experimentalFoldTruncatedThinking=false, streamObserve=false.
+	// 1. Default config keeps assistMode=legacy, foldTruncatedThinking=false, streamObserve=false.
 	const defCfg = cfgMod.resolveRuntimeConfig({});
 	assert.equal(defCfg.assistMode, "legacy");
-	assert.equal(defCfg.experimentalFoldTruncatedThinking, false);
+	assert.equal(defCfg.foldTruncatedThinking, false);
 	assert.equal(defCfg.streamObserve, false);
 	samples += 1;
 

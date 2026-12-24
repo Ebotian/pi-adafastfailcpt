@@ -2017,7 +2017,7 @@ export function planTurnBoundary(opts: {
 	readonly skipDiskWrite?: boolean;
 	readonly willContinue?: boolean;
 	readonly assistMode?: "legacy" | "shadow" | "assist";
-	readonly experimentalFoldTruncatedThinking?: boolean;
+	readonly foldTruncatedThinking?: boolean;
 	readonly turnFacts?: TurnFacts;
 	readonly messageEntryId?: string;
 }): TurnBoundaryPlan {
@@ -2115,8 +2115,7 @@ export function planTurnBoundary(opts: {
 	const existingEditIds = new Set(compactionPlan.edits.map((e) => e.targetId));
 	const failedTurnEdit = planFailedTurnEdit({
 		enabled:
-			opts.assistMode === "assist" &&
-			opts.experimentalFoldTruncatedThinking === true,
+			opts.assistMode === "assist" && opts.foldTruncatedThinking === true,
 		forcePruneThinking: opts.forcePruneThinking === true,
 		allowPruneThinking: obs.band.allowPruneThinking,
 		entries: opts.entries,

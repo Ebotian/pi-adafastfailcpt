@@ -267,7 +267,7 @@ describe("shadow/assist mode, failed turn folding, mid-log snippet & plugin hook
 			currentTok: 5000,
 			model: { provider: "llama.cpp", id: "local", contextWindow: 131_072 },
 			assistMode: "assist",
-			experimentalFoldTruncatedThinking: false,
+			foldTruncatedThinking: false,
 			messageEntryId: "e_cut",
 		});
 		expect(plan.foldedFailedTurn).toBeUndefined();

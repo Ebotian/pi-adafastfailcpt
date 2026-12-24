@@ -213,7 +213,7 @@ assert.equal(entries.some((e) => e.customType === "pi-adafastfailcpt:ff-degraded
 					strictness: 0.9,
 					assistMode: "assist",
 					streamObserve: true,
-					experimentalFoldTruncatedThinking: false,
+					foldTruncatedThinking: true,
 					hardCaps: {
 						defaultBashSec: 30,
 						maxBashSec: 180,
@@ -255,7 +255,7 @@ assert.equal(entries.some((e) => e.customType === "pi-adafastfailcpt:ff-degraded
 			expect(flagDefaults.get("ctx-pressure")).toBe("0.35");
 			expect(flagDefaults.get("ctx-assist-mode")).toBe("assist");
 			expect(flagDefaults.get("ctx-stream-observe")).toBe(true);
-			expect(flagDefaults.get("ctx-fold-truncated-thinking")).toBe(false);
+			expect(flagDefaults.get("ctx-fold-truncated-thinking")).toBe(true);
 			expect(flagDefaults.get("ff-strictness")).toBe("0.9");
 			expect(flagDefaults.get("ff-max-bash-sec")).toBe("180");
 			expect(flagDefaults.get("ff-max-codemode-ms")).toBe("240000");

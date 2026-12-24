@@ -328,7 +328,7 @@ describe("declarative user plugin config", () => {
 			strictness: 0.9,
 			assistMode: "assist",
 			streamObserve: true,
-			experimentalFoldTruncatedThinking: false,
+			foldTruncatedThinking: true,
 			hardCaps: {
 				defaultBashSec: 30,
 				maxBashSec: 180,
@@ -341,7 +341,7 @@ describe("declarative user plugin config", () => {
 			strictness: 0.9,
 			assistMode: "assist",
 			streamObserve: true,
-			experimentalFoldTruncatedThinking: false,
+			foldTruncatedThinking: true,
 			hardCaps: {
 				defaultBashSec: 30,
 				maxBashSec: 180,
@@ -354,6 +354,7 @@ describe("declarative user plugin config", () => {
 			strictness: 2.5,
 			assistMode: "bogus",
 			streamObserve: "yes",
+			experimentalFoldTruncatedThinking: true,
 			hardCaps: {
 				maxBashSec: -1,
 				maxCodemodeMs: 0,

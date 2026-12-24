@@ -84,7 +84,7 @@ export interface RuntimeConfigInput {
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly forcePruneThinking?: boolean;
 	readonly assistMode?: AssistMode;
-	readonly experimentalFoldTruncatedThinking?: boolean;
+	readonly foldTruncatedThinking?: boolean;
 	readonly streamObserve?: boolean;
 }
 
@@ -107,7 +107,7 @@ export interface RuntimeConfig {
 	readonly extraAnchorPatterns: readonly RegExp[];
 	readonly forcePruneThinking: boolean;
 	readonly assistMode: AssistMode;
-	readonly experimentalFoldTruncatedThinking: boolean;
+	readonly foldTruncatedThinking: boolean;
 	readonly streamObserve: boolean;
 }
 
@@ -276,8 +276,7 @@ export function resolveRuntimeConfig(
 			: [],
 		forcePruneThinking: input.forcePruneThinking === true,
 		assistMode,
-		experimentalFoldTruncatedThinking:
-			input.experimentalFoldTruncatedThinking === true,
+		foldTruncatedThinking: input.foldTruncatedThinking === true,
 		streamObserve: input.streamObserve === true,
 	};
 }
@@ -389,11 +388,8 @@ export function parseUserPluginConfig(raw: unknown): UserPluginConfig {
 			? { forcePruneThinking: raw.forcePruneThinking }
 			: {}),
 		...(assistMode !== undefined ? { assistMode } : {}),
-		...(typeof raw.experimentalFoldTruncatedThinking === "boolean"
-			? {
-					experimentalFoldTruncatedThinking:
-						raw.experimentalFoldTruncatedThinking,
-				}
+		...(typeof raw.foldTruncatedThinking === "boolean"
+			? { foldTruncatedThinking: raw.foldTruncatedThinking }
 			: {}),
 		...(typeof raw.streamObserve === "boolean"
 			? { streamObserve: raw.streamObserve }

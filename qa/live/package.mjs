@@ -179,7 +179,7 @@ fs.writeFileSync(
 		strictness: 0.9,
 		assistMode: "assist",
 		streamObserve: true,
-		experimentalFoldTruncatedThinking: false,
+		foldTruncatedThinking: true,
 		hardCaps: { defaultBashSec: 30, maxBashSec: 180, maxCodemodeMs: 240000 },
 	}),
 	"utf8",
@@ -196,6 +196,7 @@ const ffExt2 = res2.extensions.find((e) => e.resolvedPath.endsWith("fail_fast_pl
 assert.equal(ctxExt2.flags.get("ctx-pressure")?.default, "0.35");
 assert.equal(ctxExt2.flags.get("ctx-assist-mode")?.default, "assist");
 assert.equal(ctxExt2.flags.get("ctx-stream-observe")?.default, true);
+assert.equal(ctxExt2.flags.get("ctx-fold-truncated-thinking")?.default, true);
 assert.equal(ffExt2.flags.get("ff-strictness")?.default, "0.9");
 assert.equal(ffExt2.flags.get("ff-max-bash-sec")?.default, "180");
 assert.equal(ffExt2.flags.get("ff-max-codemode-ms")?.default, "240000");

@@ -301,9 +301,9 @@ export function registerCtxFlags(
 	});
 	pi.registerFlag("ctx-fold-truncated-thinking", {
 		description:
-			"Experimental: fold thinking blocks on skipped truncated turns when compat allows",
+			"Fold thinking blocks on skipped truncated turns when compat allows",
 		type: "boolean",
-		default: defaults?.experimentalFoldTruncatedThinking === true,
+		default: defaults?.foldTruncatedThinking === true,
 	});
 	pi.registerFlag("ctx-stream-observe", {
 		description:
@@ -716,8 +716,7 @@ export function handleToolResult(
 			extraAnchorPatterns: state.config.extraAnchorPatterns,
 			forcePruneThinking: state.config.forcePruneThinking,
 			assistMode: state.config.assistMode,
-			experimentalFoldTruncatedThinking:
-				state.config.experimentalFoldTruncatedThinking,
+			foldTruncatedThinking: state.config.foldTruncatedThinking,
 			streamObserve: state.config.streamObserve,
 		});
 	}
@@ -1437,8 +1436,7 @@ export function handleTurnEnd(
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 		willContinue,
 		assistMode: state.config.assistMode,
-		experimentalFoldTruncatedThinking:
-			state.config.experimentalFoldTruncatedThinking,
+		foldTruncatedThinking: state.config.foldTruncatedThinking,
 		...(turnFacts ? { turnFacts } : {}),
 		...(event.messageEntryId ? { messageEntryId: event.messageEntryId } : {}),
 	});
@@ -1513,8 +1511,7 @@ export function handleTurnEnd(
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 		forcePruneThinking: state.config.forcePruneThinking,
 		assistMode: state.config.assistMode,
-		experimentalFoldTruncatedThinking:
-			state.config.experimentalFoldTruncatedThinking,
+		foldTruncatedThinking: state.config.foldTruncatedThinking,
 		streamObserve: state.config.streamObserve,
 	});
 
@@ -1558,10 +1555,10 @@ export function ctxSnrPlugin(
 				? rawAssist
 				: (fallback?.assistMode ?? "legacy");
 		const rawFold = pi.getFlag("ctx-fold-truncated-thinking");
-		const experimentalFoldTruncatedThinking =
+		const foldTruncatedThinking =
 			typeof rawFold === "boolean"
 				? rawFold
-				: fallback?.experimentalFoldTruncatedThinking === true;
+				: fallback?.foldTruncatedThinking === true;
 		const rawStreamObs = pi.getFlag("ctx-stream-observe");
 		const streamObserve =
 			typeof rawStreamObs === "boolean"
@@ -1572,7 +1569,7 @@ export function ctxSnrPlugin(
 			pressure: flagPressure,
 			forcePruneThinking,
 			assistMode,
-			experimentalFoldTruncatedThinking,
+			foldTruncatedThinking,
 			streamObserve,
 			...(spillDir ? { spillDir } : {}),
 			...(model ? { model } : {}),
@@ -1883,14 +1880,12 @@ export function ctxSnrPlugin(
 			...(initialConfig?.assistMode !== undefined
 				? { assistMode: initialConfig.assistMode }
 				: { assistMode: state.config.assistMode }),
-			...(initialConfig?.experimentalFoldTruncatedThinking !== undefined
+			...(initialConfig?.foldTruncatedThinking !== undefined
 				? {
-						experimentalFoldTruncatedThinking:
-							initialConfig.experimentalFoldTruncatedThinking,
+						foldTruncatedThinking: initialConfig.foldTruncatedThinking,
 					}
 				: {
-						experimentalFoldTruncatedThinking:
-							state.config.experimentalFoldTruncatedThinking,
+						foldTruncatedThinking: state.config.foldTruncatedThinking,
 					}),
 			...(initialConfig?.streamObserve !== undefined
 				? { streamObserve: initialConfig.streamObserve }
