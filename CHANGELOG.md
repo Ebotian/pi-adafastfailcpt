@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
 ### Fixed
 
 - Disambiguated partial execution causes (`timeout`, `truncated`, `blocked`, `error`) in `incident.ts`, `hint.ts`, and `ctx_snr_plugin.ts`, and restricted `savedCallIndex` hints to strictly verified non-error, non-empty observations.
