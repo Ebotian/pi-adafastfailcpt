@@ -487,6 +487,73 @@ export function reconstructBranchTokens(
 	return total;
 }
 
+function isEmptyOuterToolOutput(txt: string): boolean {
+	const trimmed = txt.trim();
+	return (
+		trimmed === "" ||
+		/^Script completed\r?\nWall time \d+(?:\.\d+)? seconds\r?\nOutput:\s*$/i.test(
+			trimmed,
+		)
+	);
+}
+
+function extractCallExitCode(
+	call: Record<string, unknown>,
+	fallback: number,
+): number {
+	const direct =
+		typeof call.exitCode === "number" && Number.isFinite(call.exitCode)
+			? call.exitCode
+			: typeof call.exit_code === "number" && Number.isFinite(call.exit_code)
+				? call.exit_code
+				: undefined;
+	return direct !== undefined && direct !== 0 ? direct : fallback;
+}
+
+function resolveEffectiveExitCode(
+	isError: boolean | undefined,
+	rawStructured: Record<string, unknown> | undefined,
+	rawDetails: Record<string, unknown> | undefined,
+	text: string,
+): number {
+	if (typeof rawStructured?.exit_code === "number") {
+		return rawStructured.exit_code;
+	}
+	if (typeof rawDetails?.exitCode === "number") {
+		return rawDetails.exitCode;
+	}
+	if (typeof rawDetails?.exit_code === "number") {
+		return rawDetails.exit_code;
+	}
+	if (isError === true) {
+		return 1;
+	}
+	const sample =
+		text.length <= 65_536
+			? text
+			: `${text.slice(0, 8192)}\n${text.slice(-8192)}`;
+	const hasInnerTimeout = /"timed_out"\s*:\s*true/.test(sample);
+	if (hasInnerTimeout) {
+		const innerExitMatch = /"exit_code"\s*:\s*(\d+)/.exec(sample);
+		return innerExitMatch ? Number(innerExitMatch[1]) || 124 : 124;
+	}
+	if (Array.isArray(rawDetails?.calls)) {
+		for (const rawCall of rawDetails.calls) {
+			if (!rawCall || typeof rawCall !== "object" || Array.isArray(rawCall)) {
+				continue;
+			}
+			const c = rawCall as Record<string, unknown>;
+			if (c.status === "timeout" || c.status === "timed_out") {
+				return extractCallExitCode(c, 124);
+			}
+			if (c.status === "error") {
+				return extractCallExitCode(c, 1);
+			}
+		}
+	}
+	return 0;
+}
+
 export function handleToolResult(
 	event: PiToolResultEventLike,
 	ctx: PiExtensionContextLike | undefined,
@@ -551,7 +618,7 @@ export function handleToolResult(
 	if (
 		state.config.assistMode === "assist" &&
 		!hasNonText &&
-		initialJoinedText.trim() === "" &&
+		isEmptyOuterToolOutput(initialJoinedText) &&
 		rawDetails &&
 		rawDetails.outputSuppressed !== true
 	) {
@@ -613,6 +680,22 @@ export function handleToolResult(
 		return undefined;
 	}
 
+	if (
+		!hasNonText &&
+		passthroughText === undefined &&
+		initialJoinedText.trimStart().startsWith('{"ctx_ptr":true,')
+	) {
+		const rhoForPtr = state.telemetryState?.rhoHat ?? 0.42;
+		state.turnAddedTok += estimateMessageTokens(
+			{
+				role: "toolResult",
+				content: [{ type: "text", text: initialJoinedText }],
+			},
+			rhoForPtr,
+		);
+		return undefined;
+	}
+
 	const model = readModelContext(ctx, state.currentModel);
 	if (model) {
 		state.currentModel = model;
@@ -656,14 +739,16 @@ export function handleToolResult(
 			? Math.min(1, Math.max(0, estTok / state.config.ctx.contextWindow))
 			: 0;
 
+	const combined =
+		passthroughText !== undefined ? passthroughText : initialJoinedText;
 	const rhoForEst = state.telemetryState?.rhoHat ?? 0.42;
 	const sessionId = resolveSessionId(ctx, state);
-	const exitCode =
-		typeof rawStructured?.exit_code === "number"
-			? rawStructured.exit_code
-			: event.isError
-				? 1
-				: 0;
+	const exitCode = resolveEffectiveExitCode(
+		event.isError,
+		rawStructured,
+		rawDetails,
+		combined,
+	);
 
 	if (hasNonText) {
 		const origJoinedText = initialJoinedText;
@@ -684,6 +769,9 @@ export function handleToolResult(
 			...(state.config.flat ? { flat: true } : {}),
 			extraAnchorPatterns: state.config.extraAnchorPatterns,
 			...(errorByteRange ? { errorByteRange } : {}),
+			...(state.config.assistMode === "assist"
+				? { autoDetectErrorRange: true }
+				: {}),
 		});
 		const finalBlocks = mixed.modified ? mixed.blocks : event.content;
 		state.turnAddedTok += estimateMessageTokens(
@@ -718,9 +806,6 @@ export function handleToolResult(
 		};
 	}
 
-	const combined =
-		passthroughText !== undefined ? passthroughText : initialJoinedText;
-
 	const admitted = admitToolOutput({
 		rawText: combined,
 		turnIndex: state.turnIndex,
@@ -738,6 +823,9 @@ export function handleToolResult(
 		...(state.config.flat ? { flat: true } : {}),
 		extraAnchorPatterns: state.config.extraAnchorPatterns,
 		...(errorByteRange ? { errorByteRange } : {}),
+		...(state.config.assistMode === "assist"
+			? { autoDetectErrorRange: true }
+			: {}),
 	});
 	state.turnAddedTok += estimateMessageTokens(
 		{ role: "toolResult", content: [{ type: "text", text: admitted.text }] },

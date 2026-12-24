@@ -305,6 +305,7 @@ export interface AdmitToolInput {
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly extraErrorRx?: RegExp;
 	readonly errorByteRange?: { readonly start: number; readonly end: number };
+	readonly autoDetectErrorRange?: boolean;
 	readonly skipDiskWrite?: boolean;
 }
 
@@ -364,6 +365,77 @@ export function collectOutputAnchors(
 	extraPatterns: readonly RegExp[] = [],
 ): string[] {
 	return extractGenericAnchors(rawText, maxAnchors, extraPatterns);
+}
+
+const MID_LOG_ERROR_SCAN_MAX = 524_288;
+const MID_LOG_ERROR_RX =
+	/(?:^|\n)[^\n]{0,200}(?:Traceback \(most recent call last\)|(?:Syntax|Type|Reference|Value|Key|Attribute|Runtime|Assertion|Import|ModuleNotFound|Permission|FileNotFound|ConnectionRefused|Timeout|OSError|EOFError)Error:|Segmentation fault|SIGSEGV|SIGABRT|FATAL|PANIC|Assertion failed|error\[E\d+\]|"timed_out"\s*:\s*true)[^\n]*/;
+
+function detectMidLogErrorByteRange(
+	rawText: string,
+	budgetBytes: number,
+): { readonly start: number; readonly end: number } | undefined {
+	const rawBuf = Buffer.from(rawText, "utf8");
+	if (rawBuf.length <= budgetBytes) return undefined;
+	const headSkip = Math.floor(budgetBytes * 0.45);
+	const tailKeep = Math.floor(budgetBytes * 0.25);
+	const midEnd = rawBuf.length - tailKeep;
+	if (midEnd <= headSkip) return undefined;
+
+	let scanStart = headSkip;
+	while (scanStart < midEnd && ((rawBuf[scanStart] ?? 0) & 0xc0) === 0x80) {
+		scanStart += 1;
+	}
+	let scanEnd = Math.min(midEnd, scanStart + MID_LOG_ERROR_SCAN_MAX);
+	if (scanEnd < rawBuf.length) {
+		let lead = scanEnd;
+		let cont = 0;
+		while (
+			lead > scanStart &&
+			cont < 3 &&
+			((rawBuf[lead - 1] ?? 0) & 0xc0) === 0x80
+		) {
+			lead -= 1;
+			cont += 1;
+		}
+		if (lead > scanStart && lead < scanEnd) {
+			const leadByte = rawBuf[lead - 1] ?? 0;
+			const expectedLen =
+				(leadByte & 0xe0) === 0xc0
+					? 2
+					: (leadByte & 0xf0) === 0xe0
+						? 3
+						: (leadByte & 0xf8) === 0xf0
+							? 4
+							: 1;
+			if (scanEnd - (lead - 1) < expectedLen) {
+				scanEnd = lead - 1;
+			}
+		} else if (scanEnd > scanStart) {
+			const lastByte = rawBuf[scanEnd - 1] ?? 0;
+			if ((lastByte & 0x80) !== 0 && (lastByte & 0xc0) !== 0x80) {
+				scanEnd -= 1;
+			}
+		}
+	}
+	if (scanEnd <= scanStart) return undefined;
+
+	const midStr = rawBuf.subarray(scanStart, scanEnd).toString("utf8");
+	const m = MID_LOG_ERROR_RX.exec(midStr);
+	if (!m || m.index === undefined) return undefined;
+	const rawMatch = m[0];
+	const matchRelOffset = rawMatch.startsWith("\n") ? 1 : 0;
+	const cleanMatch = rawMatch.slice(matchRelOffset);
+	if (cleanMatch.length === 0) return undefined;
+	const bytePrefix = Buffer.byteLength(
+		midStr.slice(0, m.index + matchRelOffset),
+		"utf8",
+	);
+	const byteLen = Buffer.byteLength(cleanMatch, "utf8");
+	const start = scanStart + bytePrefix;
+	const end = Math.min(rawBuf.length, start + byteLen);
+	if (start < 0 || end < start || end > rawBuf.length) return undefined;
+	return { start, end };
 }
 
 export function assembleSpillView(opts: {
@@ -714,6 +786,11 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 
 	const shouldFold =
 		gzRatio < LOW_GZ_THRESHOLD || uniqLineRatio < LOW_UNIQ_THRESHOLD;
+	const effectiveErrorRange =
+		input.errorByteRange ??
+		(input.autoDetectErrorRange === true && !shouldFold
+			? detectMidLogErrorByteRange(input.rawText, budgetBytes)
+			: undefined);
 	const text = assembleSpillView({
 		headerLine: fitted.headerLine,
 		rawText: input.rawText,
@@ -725,7 +802,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 			? { extraPatterns: input.extraAnchorPatterns }
 			: {}),
 		...(input.extraErrorRx ? { extraErrorRx: input.extraErrorRx } : {}),
-		...(input.errorByteRange ? { errorByteRange: input.errorByteRange } : {}),
+		...(effectiveErrorRange ? { errorByteRange: effectiveErrorRange } : {}),
 	});
 
 	return {
@@ -767,6 +844,7 @@ export interface AdmitMixedToolInput {
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly extraErrorRx?: RegExp;
 	readonly errorByteRange?: { readonly start: number; readonly end: number };
+	readonly autoDetectErrorRange?: boolean;
 	readonly skipDiskWrite?: boolean;
 }
 
@@ -1226,6 +1304,13 @@ export function admitMixedToolBlocks(
 					headerFitErr = "ctx_ptr header exceeds allocated run budget";
 					break;
 				}
+				const runErrorRange =
+					(spillRunIndices.length === 1 ? input.errorByteRange : undefined) ??
+					(input.autoDetectErrorRange === true &&
+					!shouldFold &&
+					spillRunIndices.length === 1
+						? detectMidLogErrorByteRange(run.joinedText, runBudget)
+						: undefined);
 				const view = assembleSpillView({
 					headerLine: fitted.headerLine,
 					rawText: run.joinedText,
@@ -1237,9 +1322,7 @@ export function admitMixedToolBlocks(
 						? { extraPatterns: input.extraAnchorPatterns }
 						: {}),
 					...(input.extraErrorRx ? { extraErrorRx: input.extraErrorRx } : {}),
-					...(input.errorByteRange && spillRunIndices.length === 1
-						? { errorByteRange: input.errorByteRange }
-						: {}),
+					...(runErrorRange ? { errorByteRange: runErrorRange } : {}),
 				});
 				replacementByRun.set(rIdx, view);
 			}

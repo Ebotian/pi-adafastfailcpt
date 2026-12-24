@@ -447,4 +447,175 @@ describe("near7 regressions: stagnation & comment-spill detection", () => {
 			(reloaded.nlState.incident?.seenEventIds ?? []).length,
 		).toBeLessThanOrEqual(4);
 	});
+
+	test("supports Pi 1.10 empty envelope passthrough, auto mid-log errors, inner exit codes, and skips double-spill", () => {
+		const tmpDir = mkdtempSync(path.join(os.tmpdir(), "near7-adm-"));
+		try {
+			const makeHost = (assistMode: "legacy" | "shadow" | "assist") => {
+				const handlers = new Map<
+					string,
+					Array<(...args: unknown[]) => unknown>
+				>();
+				const api: Parameters<typeof ctxSnrPlugin>[0] = {
+					on: (ev, fn) => {
+						const list = handlers.get(ev) ?? [];
+						list.push(fn as (...args: unknown[]) => unknown);
+						handlers.set(ev, list);
+					},
+					registerFlag: () => {},
+					getFlag: () => undefined,
+					appendEntry: () => {},
+				};
+				const model = {
+					provider: "llama.cpp",
+					id: "local",
+					contextWindow: 131_072,
+				};
+				ctxSnrPlugin(api, {
+					assistMode,
+					model,
+					pressure: 0.9,
+					spillDir: path.join(tmpDir, assistMode),
+					sessionStartMs: Date.now() - 5_000,
+				});
+				const emit = (
+					ev: string,
+					payload: unknown,
+					ctx: unknown = { model },
+				) => {
+					let last: unknown;
+					for (const fn of handlers.get(ev) ?? []) last = fn(payload, ctx);
+					return last;
+				};
+				emit("session_start", {}, { model });
+				return { emit, model };
+			};
+
+			// 1. Pi 1.10 empty envelope unlocks authorized passthrough in assist only.
+			const envPayload = {
+				toolName: "codemode",
+				toolCallId: "env_1",
+				isError: false,
+				content: [
+					{
+						type: "text",
+						text: "Script completed\nWall time 0.1 seconds\nOutput:\n",
+					},
+				],
+				details: {
+					calls: [
+						{
+							readOnly: true,
+							passthroughAllowed: true,
+							status: "ok",
+							output: "PI110_PASSTHROUGH_OK",
+						},
+					],
+				},
+			};
+			expect(makeHost("assist").emit("tool_result", envPayload)).toMatchObject({
+				content: [{ type: "text", text: "PI110_PASSTHROUGH_OK" }],
+			});
+			expect(
+				makeHost("legacy").emit("tool_result", envPayload),
+			).toBeUndefined();
+			expect(
+				makeHost("shadow").emit("tool_result", envPayload),
+			).toBeUndefined();
+
+			// 2. Auto mid-log error detection extracts mid-log Traceback + ValueError in assist without explicit errorByteRange.
+			const makeNoiseLine = (i: number) =>
+				`iter=${i} val=${((i * 2654435761) >>> 0).toString(16)}\n`;
+			const head = Array.from({ length: 650 }, (_, i) => makeNoiseLine(i)).join(
+				"",
+			);
+			const errBlock =
+				'Traceback (most recent call last):\n  File "solve.py", line 42\nValueError: bad oracle modulus\n';
+			const tail = Array.from({ length: 650 }, (_, i) =>
+				makeNoiseLine(1000 + i),
+			).join("");
+			const largeLog = `${head}${errBlock}${tail}`;
+
+			const assistOut = makeHost("assist").emit("tool_result", {
+				toolName: "codemode",
+				toolCallId: "mid_err_1",
+				isError: false,
+				content: [{ type: "text", text: largeLog }],
+				details: { calls: [{ status: "error" }] },
+			}) as { content: Array<{ text: string }> };
+			const legacyOut = makeHost("legacy").emit("tool_result", {
+				toolName: "codemode",
+				toolCallId: "mid_err_1",
+				isError: false,
+				content: [{ type: "text", text: largeLog }],
+				details: { calls: [{ status: "error" }] },
+			}) as { content: Array<{ text: string }> };
+			const shadowOut = makeHost("shadow").emit("tool_result", {
+				toolName: "codemode",
+				toolCallId: "mid_err_1",
+				isError: false,
+				content: [{ type: "text", text: largeLog }],
+				details: { calls: [{ status: "error" }] },
+			}) as { content: Array<{ text: string }> };
+
+			expect(assistOut.content[0]?.text).toContain("...[error_context]...");
+			expect(assistOut.content[0]?.text).toContain(
+				"Traceback (most recent call last)",
+			);
+			// details.calls status=error sets exit_code: 1 even when outer isError=false
+			expect(assistOut.content[0]?.text).toContain('"exit_code":1,');
+			expect(legacyOut.content[0]?.text).not.toContain("...[error_context]...");
+			expect(shadowOut.content[0]?.text).not.toContain("...[error_context]...");
+			const normalizePtr = (s: string) =>
+				s
+					.replace(/"ptr":"[^"]+"/g, '"ptr":"PTR"')
+					.replace(/'--','[^']+'/g, "'--','PTR'")
+					.replace(/'--' '[^']+'/g, "'--' 'PTR'")
+					.replace(/"restore":"[^"]+"/g, '"restore":"RESTORE"')
+					.replace(/"restore_argv":\[[^\]]+\]/g, '"restore_argv":[]')
+					.replace(
+						/\.\.\.\[spilled ([^\]]+?) -> [^\]]+\]\.\.\./g,
+						"...[spilled $1 -> PTR]...",
+					);
+			expect(normalizePtr(shadowOut.content[0]?.text ?? "")).toBe(
+				normalizePtr(legacyOut.content[0]?.text ?? ""),
+			);
+
+			// 3. Inner {"timed_out":true,"exit_code":124} propagates exit_code: 124 on spill.
+			const innerTimeoutHead =
+				'Script completed\nWall time 30.1 seconds\nOutput:\n{"domain":"program","timed_out":true,"exit_code":124}\n';
+			const timeoutOut = makeHost("assist").emit("tool_result", {
+				toolName: "codemode",
+				toolCallId: "mid_to_1",
+				isError: false,
+				content: [{ type: "text", text: `${innerTimeoutHead}${largeLog}` }],
+			}) as { content: Array<{ text: string }> };
+			expect(timeoutOut.content[0]?.text).toContain('"exit_code":124,');
+
+			// 4. Already-spilled ctx_ptr tool result is never double-spilled.
+			const preSpilled = JSON.stringify({
+				ctx_ptr: true,
+				ptr: path.join(tmpDir, "already.log"),
+				bytes: 50_000,
+				est_tok: 21_000,
+				gz_ratio: 0.4,
+				uniq_line_ratio: 0.9,
+				entropy: 0.6,
+				exit_code: 0,
+				cmd_sig: "x",
+				anchors: [],
+				restore: "sed -n '1,10p' already.log",
+			});
+			const bigPtrText = `${preSpilled}\n...[spilled]...\n${"Z".repeat(30_000)}`;
+			const ptrRes = makeHost("assist").emit("tool_result", {
+				toolName: "codemode",
+				toolCallId: "ptr_1",
+				isError: false,
+				content: [{ type: "text", text: bigPtrText }],
+			});
+			expect(ptrRes).toBeUndefined();
+		} finally {
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });
