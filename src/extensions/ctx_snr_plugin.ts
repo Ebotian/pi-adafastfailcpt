@@ -170,6 +170,27 @@ export interface CtxPluginState {
 }
 
 const MAX_CMD_SIG_ENTRIES = 256;
+const MAX_INCIDENT_PERSIST_BYTES = 12_288;
+const MAX_PERSISTED_SEEN_IDS = 4;
+
+function buildIncidentPersistSig(
+	nlState: NlWrapupState,
+	envEpoch: number,
+	lastBranchId: string,
+): string {
+	const inc = nlState.incident;
+	const extra = inc?.extraContinueUsed ?? nlState.incidentRecoveries > 0;
+	return [
+		nlState.phase,
+		inc?.truncStreak ?? 0,
+		inc?.budgetHitStreak ?? 0,
+		inc?.commentSpillStreak ?? 0,
+		extra ? 1 : 0,
+		inc?.repeatHintEmitted ? 1 : 0,
+		envEpoch,
+		lastBranchId,
+	].join("|");
+}
 const lastProjectionSigByState = new WeakMap<CtxPluginState, string>();
 const projectionGenByState = new WeakMap<CtxPluginState, number>();
 
@@ -1496,21 +1517,38 @@ export function ctxSnrPlugin(
 		lastBranchId: "main",
 	};
 
+	let lastPersistedIncidentSig = "";
+	let incidentPersistedBytes = 0;
+
 	const persistState = (reason: string): void => {
 		if (reason === "incident_state") {
 			const inc = state.nlState.incident;
-			pi.appendEntry?.("pi-adafastfailcpt:incident-state", {
+			const payload = {
 				v: 1,
 				phase: state.nlState.phase,
 				truncStreak: inc?.truncStreak ?? 0,
 				budgetHitStreak: inc?.budgetHitStreak ?? 0,
+				commentSpillStreak: inc?.commentSpillStreak ?? 0,
 				extraContinueUsed:
 					inc?.extraContinueUsed ?? state.nlState.incidentRecoveries > 0,
 				repeatHintEmitted: inc?.repeatHintEmitted ?? false,
 				envEpoch: state.envEpoch,
 				lastBranchId: state.lastBranchId,
-				seenEventIds: (inc?.seenEventIds ?? []).slice(-16),
-			});
+				seenEventIds: (inc?.seenEventIds ?? []).slice(-MAX_PERSISTED_SEEN_IDS),
+			};
+			const nextSig = buildIncidentPersistSig(
+				state.nlState,
+				state.envEpoch,
+				state.lastBranchId,
+			);
+			const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+			if (incidentPersistedBytes + bytes > MAX_INCIDENT_PERSIST_BYTES) {
+				lastPersistedIncidentSig = nextSig;
+				return;
+			}
+			incidentPersistedBytes += bytes;
+			lastPersistedIncidentSig = nextSig;
+			pi.appendEntry?.("pi-adafastfailcpt:incident-state", payload);
 			return;
 		}
 		pi.appendEntry?.("pi-adafastfailcpt:ctx-state", {
@@ -1545,6 +1583,7 @@ export function ctxSnrPlugin(
 		state.lastBranchId = "main";
 		state.shadowLastDecision = undefined;
 		state.lastIncidentStep = undefined;
+		incidentPersistedBytes = 0;
 
 		const branch = ctx?.sessionManager?.getBranch?.();
 		if (
@@ -1594,6 +1633,11 @@ export function ctxSnrPlugin(
 										: 0,
 								extraContinueUsed: extraUsed,
 								repeatHintEmitted: d.repeatHintEmitted === true,
+								commentSpillStreak:
+									typeof d.commentSpillStreak === "number" &&
+									Number.isInteger(d.commentSpillStreak)
+										? Math.min(2, Math.max(0, d.commentSpillStreak))
+										: 0,
 								duplicateFailureCount: 0,
 								lastFailure: null,
 								envEpoch:
@@ -1633,6 +1677,7 @@ export function ctxSnrPlugin(
 						budgetHitStreak: 0,
 						extraContinueUsed: true,
 						repeatHintEmitted: false,
+						commentSpillStreak: 0,
 						duplicateFailureCount: 0,
 						lastFailure: null,
 						envEpoch: 0,
@@ -1642,6 +1687,11 @@ export function ctxSnrPlugin(
 				};
 			}
 		}
+		lastPersistedIncidentSig = buildIncidentPersistSig(
+			state.nlState,
+			state.envEpoch,
+			state.lastBranchId,
+		);
 
 		const usageStart = ctx?.getContextUsage?.()?.tokens;
 		const initTok =
@@ -2000,7 +2050,21 @@ export function ctxSnrPlugin(
 			state.lastIncidentStep &&
 			!state.lastIncidentStep.deduplicated
 		) {
-			persistState("incident_state");
+			const step = state.lastIncidentStep;
+			const curSig = buildIncidentPersistSig(
+				state.nlState,
+				state.envEpoch,
+				state.lastBranchId,
+			);
+			const stepEmitted =
+				step.triggered !== "none" ||
+				step.hint.text.length > 0 ||
+				step.action.kind !== "none" ||
+				step.continueExtra ||
+				step.deadlineContinue;
+			if (curSig !== lastPersistedIncidentSig || stepEmitted) {
+				persistState("incident_state");
+			}
 		}
 		return out;
 	});

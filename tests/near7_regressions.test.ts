@@ -291,4 +291,160 @@ describe("near7 regressions: stagnation & comment-spill detection", () => {
 		// Turn 4: productive low-comment turn -> 0 hints
 		expect(runTurn(4, "return 2;", "res_4")).toBeUndefined();
 	});
+
+	test("bounds incident-state persistence under 16 KiB over 200 turns and restores streaks on reload", () => {
+		const runSession = (mixedIncidents: boolean) => {
+			const handlers = new Map<
+				string,
+				Array<(...args: unknown[]) => unknown>
+			>();
+			const branch: Array<Record<string, unknown>> = [];
+			let incidentBytes = 0;
+			let incidentCount = 0;
+			const api: Parameters<typeof ctxSnrPlugin>[0] = {
+				on: (ev, fn) => {
+					const list = handlers.get(ev) ?? [];
+					list.push(fn as (...args: unknown[]) => unknown);
+					handlers.set(ev, list);
+				},
+				registerFlag: () => {},
+				getFlag: () => undefined,
+				appendEntry: (customType, data) => {
+					branch.push({ type: "custom", customType, data });
+					if (customType === "pi-adafastfailcpt:incident-state") {
+						incidentCount += 1;
+						incidentBytes += Buffer.byteLength(JSON.stringify(data), "utf8");
+					}
+				},
+			};
+			const emit = (ev: string, payload: unknown, ctx: unknown) => {
+				let last: unknown;
+				for (const fn of handlers.get(ev) ?? []) last = fn(payload, ctx);
+				return last;
+			};
+			const model = {
+				provider: "llama.cpp",
+				id: "local",
+				contextWindow: 131_072,
+			};
+			const state = ctxSnrPlugin(api, {
+				assistMode: "assist",
+				model,
+				sessionStartMs: Date.now() - 10_000,
+				hardCaps: { sessionDeadlineSec: 1200 },
+			});
+			const sessionManager = { getBranch: () => branch };
+			emit("session_start", {}, { model, sessionManager });
+
+			const commentHeavy = `${"// pondering\n".repeat(90)}return 1;`;
+			for (let t = 1; t <= 200; t += 1) {
+				emit("turn_start", { turnIndex: t }, { model, sessionManager });
+				const mode = mixedIncidents ? t % 5 : 0;
+				const isTrunc = mode === 1;
+				const isBudgetHit = mode === 2 || mode === 3;
+				const useComment = mode === 3;
+				emit(
+					"turn_end",
+					{
+						outcome: "completed",
+						messageEntryId: `uuid-turn-${t}`,
+						toolResultEntryIds: [`res-turn-${t}`],
+						message: {
+							role: "assistant",
+							stopReason: isTrunc ? "length" : "toolUse",
+							content: [
+								...(isBudgetHit
+									? [
+											{
+												type: "thinking",
+												thinking:
+													"thinking\nreasoning_budget=0; action=conclude\n",
+											},
+										]
+									: []),
+								{
+									type: "toolCall",
+									id: `tc_${t}`,
+									name: "codemode",
+									arguments: {
+										code: useComment ? commentHeavy : `print(${t})`,
+									},
+								},
+							],
+						},
+						toolResults: isTrunc
+							? []
+							: [
+									{
+										toolCallId: `tc_${t}`,
+										toolName: "codemode",
+										isError: false,
+										content: [{ type: "text", text: `Output:\nok_${t}` }],
+									},
+								],
+						entries: [],
+						continue: false,
+						context: { contextEntries: [] },
+					},
+					{ model, sessionManager },
+				);
+			}
+			return { state, branch, incidentBytes, incidentCount, emit, model };
+		};
+
+		const quiet = runSession(false);
+		expect(quiet.incidentCount).toBe(0);
+		expect(quiet.incidentBytes).toBe(0);
+
+		const mixed = runSession(true);
+		expect(mixed.incidentBytes).toBeGreaterThan(0);
+		expect(mixed.incidentBytes).toBeLessThanOrEqual(12_288);
+		expect(mixed.incidentBytes).toBeLessThanOrEqual(16_384);
+
+		// Verify session reload restores persisted incident fields faithfully.
+		const expectedTrunc = mixed.state.nlState.incident?.truncStreak ?? 0;
+		const expectedBudget = mixed.state.nlState.incident?.budgetHitStreak ?? 0;
+		const expectedComment =
+			mixed.state.nlState.incident?.commentSpillStreak ?? 0;
+		const expectedExtra =
+			mixed.state.nlState.incident?.extraContinueUsed ?? false;
+		const expectedPhase = mixed.state.nlState.phase;
+
+		const handlers2 = new Map<string, Array<(...args: unknown[]) => unknown>>();
+		const reloaded = ctxSnrPlugin(
+			{
+				on: (ev, fn) => {
+					const list = handlers2.get(ev) ?? [];
+					list.push(fn as (...args: unknown[]) => unknown);
+					handlers2.set(ev, list);
+				},
+				registerFlag: () => {},
+				getFlag: () => undefined,
+				appendEntry: () => {},
+			},
+			{
+				assistMode: "assist",
+				model: mixed.model,
+				sessionStartMs: Date.now() - 10_000,
+				hardCaps: { sessionDeadlineSec: 1200 },
+			},
+		);
+		for (const fn of handlers2.get("session_start") ?? []) {
+			fn(
+				{},
+				{
+					model: mixed.model,
+					sessionManager: { getBranch: () => mixed.branch },
+				},
+			);
+		}
+		expect(reloaded.nlState.phase).toBe(expectedPhase);
+		expect(reloaded.nlState.incident?.truncStreak).toBe(expectedTrunc);
+		expect(reloaded.nlState.incident?.budgetHitStreak).toBe(expectedBudget);
+		expect(reloaded.nlState.incident?.commentSpillStreak).toBe(expectedComment);
+		expect(reloaded.nlState.incident?.extraContinueUsed).toBe(expectedExtra);
+		expect(
+			(reloaded.nlState.incident?.seenEventIds ?? []).length,
+		).toBeLessThanOrEqual(4);
+	});
 });
