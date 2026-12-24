@@ -11,6 +11,7 @@ import {
 	computeDynamicBand,
 	initTelemetryState,
 } from "../src/estimators/telemetry.ts";
+import { ctxSnrPlugin } from "../src/extensions/ctx_snr_plugin.ts";
 
 function buildHeavyHistory(count: number): ProjectedEntryLike[] {
 	const entries: ProjectedEntryLike[] = [];
@@ -151,5 +152,143 @@ describe("near7 regressions: epoch estimation & deadline guard", () => {
 		} finally {
 			rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("near7 regressions: stagnation & comment-spill detection", () => {
+	function makeAssistPlugin() {
+		const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+		const api: Parameters<typeof ctxSnrPlugin>[0] = {
+			on: (ev, fn) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn as (...args: unknown[]) => unknown);
+				handlers.set(ev, list);
+			},
+			registerFlag: () => {},
+			getFlag: () => undefined,
+			appendEntry: () => {},
+		};
+		const model = {
+			provider: "llama.cpp",
+			id: "local",
+			contextWindow: 262_144,
+		};
+		const state = ctxSnrPlugin(api, { assistMode: "assist", model });
+		const emit = (ev: string, payload: unknown) => {
+			let last: unknown;
+			for (const fn of handlers.get(ev) ?? []) last = fn(payload, { model });
+			return last;
+		};
+		emit("session_start", {});
+		return { state, emit };
+	}
+
+	test("detects identical-output loops under budgetHitStreak=3 ignoring Wall time jitter", () => {
+		const { emit } = makeAssistPlugin();
+		const runBudgetTurn = (turn: number, wallSec: string, body: string) =>
+			emit("turn_end", {
+				outcome: "completed",
+				messageEntryId: `m_${turn}`,
+				toolResultEntryIds: [`r_${turn}`],
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					content: [
+						{
+							type: "thinking",
+							thinking: "reasoning\nreasoning_budget=0; action=conclude\n",
+						},
+						{
+							type: "toolCall",
+							id: `c_${turn}`,
+							name: "codemode",
+							arguments: { code: `run(${turn});` },
+						},
+					],
+				},
+				toolResults: [
+					{
+						toolCallId: `c_${turn}`,
+						toolName: "codemode",
+						isError: false,
+						content: [
+							{
+								type: "text",
+								text: `Script completed\nWall time ${wallSec} seconds\nOutput:\n\n${body}`,
+							},
+						],
+					},
+				],
+				entries: [],
+				continue: false,
+				context: { contextEntries: [] },
+			}) as { entries?: Array<{ content: string }> } | undefined;
+
+		// Turn 1: baseline output (budgetHitStreak=1) -> 0 hints
+		expect(runBudgetTurn(1, "0.2", "SAME_500_ERR")).toBeUndefined();
+		// Turn 2: identical output (budgetHitStreak=2) -> 0 hints (streak < 3)
+		expect(runBudgetTurn(2, "0.3", "SAME_500_ERR")).toBeUndefined();
+		// Turn 3: identical output (budgetHitStreak=3) -> emits unchanged repeat_fail
+		const t3 = runBudgetTurn(3, "0.4", "SAME_500_ERR");
+		expect(t3?.entries?.[0]?.content).toBe(
+			"Same output twice. Change one input or pivot approach.",
+		);
+		// Turn 4: still identical -> deduplicated/silent
+		expect(runBudgetTurn(4, "0.5", "SAME_500_ERR")).toBeUndefined();
+		// Turn 5: genuinely new output clears repeatHintEmitted
+		expect(runBudgetTurn(5, "0.2", "NEW_OBSERVATION_200")).toBeUndefined();
+	});
+
+	test("detects consecutive comment-spill under budgetHitStreak=3 without false positives", () => {
+		const { emit } = makeAssistPlugin();
+		const commentHeavy = `${"// pondering step\n".repeat(90)}return 1;`;
+		const runTurn = (turn: number, code: string, body: string) =>
+			emit("turn_end", {
+				outcome: "completed",
+				messageEntryId: `mc_${turn}`,
+				toolResultEntryIds: [`rc_${turn}`],
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					content: [
+						{
+							type: "thinking",
+							thinking: "reasoning\nreasoning_budget=0; action=conclude\n",
+						},
+						{
+							type: "toolCall",
+							id: `cc_${turn}`,
+							name: "codemode",
+							arguments: { code },
+						},
+					],
+				},
+				toolResults: [
+					{
+						toolCallId: `cc_${turn}`,
+						toolName: "codemode",
+						isError: false,
+						content: [{ type: "text", text: `Output:\n${body}` }],
+					},
+				],
+				entries: [],
+				continue: false,
+				context: { contextEntries: [] },
+			}) as
+				| { entries?: Array<{ content: string }>; continue: boolean }
+				| undefined;
+
+		// Turn 1: clean budget hit -> 0 hints
+		expect(runTurn(1, "return 1;", "res_1")).toBeUndefined();
+		// Turn 2: first comment spill (streak=1) -> 0 hints
+		expect(runTurn(2, commentHeavy, "res_2")).toBeUndefined();
+		// Turn 3: second consecutive comment spill at budgetHitStreak=3 -> emits once, no extra continue
+		const t3 = runTurn(3, commentHeavy, "res_3");
+		expect(t3?.continue).toBe(false);
+		expect(t3?.entries?.[0]?.content).toBe(
+			"Budget hit with mostly comments. Send one short code probe.",
+		);
+		// Turn 4: productive low-comment turn -> 0 hints
+		expect(runTurn(4, "return 2;", "res_4")).toBeUndefined();
 	});
 });

@@ -31,12 +31,15 @@ export type RestrictedToolName =
 
 export type PartialCause = "timeout" | "truncated" | "blocked" | "error";
 
+export type RepeatKind = "error" | "unchanged" | "comment_spill";
+
 export type SyntaxFixCode = "" | "unclosed_string" | "missing_brace" | "syntax";
 
 export interface HintRawFields {
 	readonly kind?: HintCode;
 	readonly tool?: string;
 	readonly partialCause?: PartialCause;
+	readonly repeatKind?: RepeatKind;
 	readonly finishedCount?: number;
 	readonly failedIndex?: number;
 	readonly savedCallIndex?: number;
@@ -55,6 +58,7 @@ export interface EncodedHintFields {
 	readonly kind: HintCode;
 	readonly tool: RestrictedToolName;
 	readonly partialCause: PartialCause | "";
+	readonly repeatKind: RepeatKind | "";
 	readonly finishedCount: number | undefined;
 	readonly failedIndex: number | undefined;
 	readonly savedCallIndex: number | undefined;
@@ -117,6 +121,12 @@ const VALID_PARTIAL_CAUSES = new Set<string>([
 	"error",
 ]);
 
+const VALID_REPEAT_KINDS = new Set<string>([
+	"error",
+	"unchanged",
+	"comment_spill",
+]);
+
 export function encodeFields(raw: HintRawFields): EncodedHintFields {
 	const kind: HintCode =
 		typeof raw.kind === "string" && VALID_KINDS.has(raw.kind)
@@ -130,6 +140,10 @@ export function encodeFields(raw: HintRawFields): EncodedHintFields {
 		typeof raw.partialCause === "string" &&
 		VALID_PARTIAL_CAUSES.has(raw.partialCause)
 			? (raw.partialCause as PartialCause)
+			: "";
+	const repeatKind: RepeatKind | "" =
+		typeof raw.repeatKind === "string" && VALID_REPEAT_KINDS.has(raw.repeatKind)
+			? (raw.repeatKind as RepeatKind)
 			: "";
 
 	let finishedCount: number | undefined;
@@ -195,6 +209,7 @@ export function encodeFields(raw: HintRawFields): EncodedHintFields {
 		kind,
 		tool,
 		partialCause,
+		repeatKind,
 		finishedCount,
 		failedIndex,
 		savedCallIndex,
@@ -369,10 +384,22 @@ export function formatHint(raw: HintRawFields): FormattedHint {
 			}
 			break;
 		case "repeat_fail":
-			variants = [
-				"Same error twice. Change one input and check the result.",
-				"Change one input and check the result.",
-			];
+			if (f.repeatKind === "unchanged") {
+				variants = [
+					"Same output twice. Change one input or pivot approach.",
+					"Change one input or pivot approach.",
+				];
+			} else if (f.repeatKind === "comment_spill") {
+				variants = [
+					"Budget hit with mostly comments. Send one short code probe.",
+					"Send one short code probe.",
+				];
+			} else {
+				variants = [
+					"Same error twice. Change one input and check the result.",
+					"Change one input and check the result.",
+				];
+			}
 			break;
 		case "text_trunc":
 			variants = [

@@ -102,6 +102,8 @@ export async function run({
 		},
 		{ kind: "syntax_loc", line: 7, col: 12, fixCode: "unclosed_string" },
 		{ kind: "repeat_fail" },
+		{ kind: "repeat_fail", repeatKind: "unchanged" },
+		{ kind: "repeat_fail", repeatKind: "comment_spill" },
 		{ kind: "text_trunc" },
 		{ kind: "deadline", remainingSec: 38, savedCallIndex: 2 },
 		{ kind: "missing_arg", tool: "bash", missingKey: "command" },

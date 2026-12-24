@@ -6,6 +6,7 @@ import {
 	formatHint,
 	type HintCode,
 	type PartialCause,
+	type RepeatKind,
 } from "../core/hint.ts";
 
 export const MAX_BATCH_CALLS = 32;
@@ -116,6 +117,8 @@ export interface TurnFacts {
 	readonly trustedSuccess?: boolean;
 	readonly resultChanged?: boolean;
 	readonly hasNewVerifiedObservation?: boolean;
+	readonly repeatedIdenticalOutput?: boolean;
+	readonly highCommentSpill?: boolean;
 	readonly envEpoch?: number;
 	readonly freeBytes?: number;
 	readonly separator?: string;
@@ -128,6 +131,7 @@ export interface IncidentState {
 	readonly budgetHitStreak: number;
 	readonly extraContinueUsed: boolean;
 	readonly repeatHintEmitted: boolean;
+	readonly commentSpillStreak?: number;
 	readonly duplicateFailureCount: number;
 	readonly lastFailure: FailureFingerprint | null;
 	readonly envEpoch: number;
@@ -141,6 +145,8 @@ export interface ProgressUpdate {
 	readonly duplicateFailureCount: number;
 	readonly lastFailure: FailureFingerprint | null;
 	readonly repeatHintEmitted: boolean;
+	readonly commentSpillStreak: number;
+	readonly repeatKind?: RepeatKind;
 	readonly hasNewFact: boolean;
 	readonly envEpoch: number;
 }
@@ -149,6 +155,7 @@ export interface ActionChoice {
 	readonly kind: HintCode;
 	readonly tool: string;
 	readonly partialCause: PartialCause | undefined;
+	readonly repeatKind: RepeatKind | undefined;
 	readonly nextPhase: IncidentPhase;
 	readonly nextTruncStreak: number;
 	readonly needsRecovery: boolean;
@@ -165,6 +172,7 @@ export interface ActionChoice {
 	readonly hostAlreadyReportedNotRun: boolean;
 	readonly hostAlreadyGaveNextAction: boolean;
 	readonly nextRepeatHintEmitted: boolean;
+	readonly nextCommentSpillStreak: number;
 }
 
 export interface IncidentStepInput {
@@ -565,6 +573,10 @@ export function updateProgress(
 	const budgetHitStreak = facts.trustedBudgetHit
 		? Math.min(prev.budgetHitStreak + 1, 3)
 		: 0;
+	const commentSpillStreak =
+		facts.trustedBudgetHit && facts.highCommentSpill === true
+			? Math.min((prev.commentSpillStreak ?? 0) + 1, 2)
+			: 0;
 	const nextEnvEpoch =
 		facts.envEpoch !== undefined ? facts.envEpoch : prev.envEpoch;
 	const envChanged =
@@ -583,6 +595,7 @@ export function updateProgress(
 			duplicateFailureCount: 0,
 			lastFailure: null,
 			repeatHintEmitted: false,
+			commentSpillStreak,
 			hasNewFact: true,
 			envEpoch: nextEnvEpoch,
 		};
@@ -615,6 +628,8 @@ export function updateProgress(
 			duplicateFailureCount: same ? prev.duplicateFailureCount + 1 : 1,
 			lastFailure: cur,
 			repeatHintEmitted: same ? prev.repeatHintEmitted : false,
+			commentSpillStreak,
+			...(same ? { repeatKind: "error" as const } : {}),
 			hasNewFact,
 			envEpoch: nextEnvEpoch,
 		};
@@ -628,6 +643,21 @@ export function updateProgress(
 			duplicateFailureCount: 0,
 			lastFailure: null,
 			repeatHintEmitted: false,
+			commentSpillStreak,
+			hasNewFact,
+			envEpoch: nextEnvEpoch,
+		};
+	}
+
+	if (facts.repeatedIdenticalOutput === true && !hasNewFact) {
+		return {
+			budgetHitStreak,
+			isDuplicateFailure: true,
+			duplicateFailureCount: Math.max(2, prev.duplicateFailureCount + 1),
+			lastFailure: null,
+			repeatHintEmitted: prev.repeatHintEmitted,
+			commentSpillStreak,
+			repeatKind: "unchanged",
 			hasNewFact,
 			envEpoch: nextEnvEpoch,
 		};
@@ -639,6 +669,7 @@ export function updateProgress(
 		duplicateFailureCount: prev.duplicateFailureCount,
 		lastFailure: prev.lastFailure,
 		repeatHintEmitted: prev.repeatHintEmitted,
+		commentSpillStreak,
 		hasNewFact,
 		envEpoch: nextEnvEpoch,
 	};
@@ -654,6 +685,7 @@ export function chooseAction(input: {
 	const base = {
 		tool: receipt.primaryTool,
 		partialCause: undefined as PartialCause | undefined,
+		repeatKind: undefined as RepeatKind | undefined,
 		nextPhase: state.phase,
 		nextTruncStreak: state.truncStreak,
 		needsRecovery: false,
@@ -670,6 +702,7 @@ export function chooseAction(input: {
 		hostAlreadyReportedNotRun: receipt.hostAlreadyReportedNotRun,
 		hostAlreadyGaveNextAction: receipt.hostAlreadyGaveNextAction,
 		nextRepeatHintEmitted: progress.repeatHintEmitted,
+		nextCommentSpillStreak: progress.commentSpillStreak,
 	};
 
 	if (state.phase === "SOFT_CONCLUDE") {
@@ -853,7 +886,7 @@ export function chooseAction(input: {
 		};
 	}
 
-	// 6. Repeated identical failure on 3rd+ consecutive budget hit without new facts.
+	// 6. Repeated identical failure/output or comment-spill stagnation on 3rd+ consecutive budget hit.
 	if (
 		progress.budgetHitStreak === 3 &&
 		progress.isDuplicateFailure &&
@@ -863,7 +896,21 @@ export function chooseAction(input: {
 		return {
 			...base,
 			kind: "repeat_fail",
+			repeatKind: progress.repeatKind ?? "error",
 			nextRepeatHintEmitted: true,
+		};
+	}
+	if (
+		progress.budgetHitStreak === 3 &&
+		progress.commentSpillStreak >= 2 &&
+		!progress.repeatHintEmitted
+	) {
+		return {
+			...base,
+			kind: "repeat_fail",
+			repeatKind: "comment_spill",
+			nextRepeatHintEmitted: true,
+			nextCommentSpillStreak: 0,
 		};
 	}
 
@@ -907,6 +954,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 			duplicateFailureCount: state.duplicateFailureCount,
 			lastFailure: state.lastFailure,
 			repeatHintEmitted: state.repeatHintEmitted,
+			commentSpillStreak: state.commentSpillStreak ?? 0,
 			hasNewFact: false,
 			envEpoch: state.envEpoch,
 		};
@@ -914,6 +962,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 			kind: "none",
 			tool: "",
 			partialCause: undefined,
+			repeatKind: undefined,
 			nextPhase: state.phase,
 			nextTruncStreak: state.truncStreak,
 			needsRecovery: false,
@@ -930,6 +979,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 			hostAlreadyReportedNotRun: false,
 			hostAlreadyGaveNextAction: false,
 			nextRepeatHintEmitted: state.repeatHintEmitted,
+			nextCommentSpillStreak: state.commentSpillStreak ?? 0,
 		};
 		return {
 			state,
@@ -963,6 +1013,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 		kind: action.kind,
 		tool: action.tool,
 		...(action.partialCause ? { partialCause: action.partialCause } : {}),
+		...(action.repeatKind ? { repeatKind: action.repeatKind } : {}),
 		...(action.finishedCount !== undefined
 			? { finishedCount: action.finishedCount }
 			: {}),
@@ -1017,6 +1068,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 		budgetHitStreak: progress.budgetHitStreak,
 		extraContinueUsed: state.extraContinueUsed || continueExtra,
 		repeatHintEmitted: action.nextRepeatHintEmitted,
+		commentSpillStreak: action.nextCommentSpillStreak,
 		duplicateFailureCount: progress.duplicateFailureCount,
 		lastFailure: progress.lastFailure,
 		envEpoch: progress.envEpoch,

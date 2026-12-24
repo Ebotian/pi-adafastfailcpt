@@ -739,6 +739,19 @@ export function handleToolResult(
 	};
 }
 
+function normalizeToolOutputForDigest(txt: string): string {
+	return txt
+		.replace(
+			/^Script completed\r?\nWall time \d+(?:\.\d+)? seconds\r?\n/,
+			"Script completed\n",
+		)
+		.replace(
+			/^Script failed\r?\nWall time \d+(?:\.\d+)? seconds\r?\n/,
+			"Script failed\n",
+		)
+		.trim();
+}
+
 function collectTurnFacts(
 	event: PiTurnEndEventLike,
 	state: CtxPluginState,
@@ -775,6 +788,8 @@ function collectTurnFacts(
 	const calls: CallFact[] = [];
 	let commentLines = 0;
 	let codeLines = 0;
+	let commentChars = 0;
+	let codeChars = 0;
 
 	if (Array.isArray(event.message.content)) {
 		for (let i = 0; i < event.message.content.length; i += 1) {
@@ -817,10 +832,14 @@ function collectTurnFacts(
 					}
 				}
 				if (toolName === "codemode" && args && typeof args.code === "string") {
+					codeChars += args.code.length;
 					const ls = args.code.split("\n");
 					codeLines += ls.length;
 					for (const l of ls) {
-						if (/^\s*(?:#|\/\/|\/\*|\*)/.test(l)) commentLines += 1;
+						if (/^\s*(?:#|\/\/|\/\*|\*)/.test(l)) {
+							commentLines += 1;
+							commentChars += l.length;
+						}
 					}
 				}
 				calls.push({
@@ -838,6 +857,7 @@ function collectTurnFacts(
 	let failure: TurnFacts["failure"];
 	let hasNewVerifiedArtifact = false;
 	let trustedSuccess = false;
+	let anyNonErrorExecuted = false;
 	let resultChanged = false;
 	let hasNewVerifiedObservation = false;
 	const digestHasher = createHash("sha256");
@@ -867,7 +887,7 @@ function collectTurnFacts(
 			}
 			txt = parts.join("\n");
 		}
-		digestHasher.update(txt);
+		digestHasher.update(normalizeToolOutputForDigest(txt));
 		digestHasher.update("\0");
 
 		const detailsRec =
@@ -1076,8 +1096,7 @@ function collectTurnFacts(
 			hasNewVerifiedArtifact = true;
 		}
 		if (!isError && !hostRejectedNotRun) {
-			trustedSuccess = true;
-			hasNewVerifiedObservation = true;
+			anyNonErrorExecuted = true;
 		}
 		if (
 			!failure &&
@@ -1132,6 +1151,15 @@ function collectTurnFacts(
 	if (curDigest) {
 		state.lastResultDigest = curDigest;
 	}
+	trustedSuccess = anyNonErrorExecuted;
+	hasNewVerifiedObservation = anyNonErrorExecuted && resultChanged;
+	const repeatedIdenticalOutput =
+		curDigest.length > 0 && !resultChanged && event.toolResults.length > 0;
+	const highCommentSpill =
+		trustedBudgetHit &&
+		commentChars >= 1200 &&
+		codeChars > 0 &&
+		commentChars / codeChars >= 0.45;
 
 	const commentRatio =
 		codeLines > 0 ? Number((commentLines / codeLines).toFixed(3)) : undefined;
@@ -1184,6 +1212,8 @@ function collectTurnFacts(
 		...(trustedSuccess ? { trustedSuccess: true } : {}),
 		...(resultChanged ? { resultChanged: true } : {}),
 		...(hasNewVerifiedObservation ? { hasNewVerifiedObservation: true } : {}),
+		...(repeatedIdenticalOutput ? { repeatedIdenticalOutput: true } : {}),
+		...(highCommentSpill ? { highCommentSpill: true } : {}),
 		envEpoch: state.envEpoch,
 		...(streamObs ? { streamObservation: streamObs } : {}),
 	};
@@ -1650,6 +1680,7 @@ export function ctxSnrPlugin(
 					lastFailure: null,
 					duplicateFailureCount: 0,
 					repeatHintEmitted: false,
+					commentSpillStreak: 0,
 					budgetHitStreak: 0,
 				},
 			};
@@ -1675,6 +1706,7 @@ export function ctxSnrPlugin(
 					lastFailure: null,
 					duplicateFailureCount: 0,
 					repeatHintEmitted: false,
+					commentSpillStreak: 0,
 					budgetHitStreak: 0,
 					envEpoch: state.envEpoch,
 				},
@@ -1744,6 +1776,7 @@ export function ctxSnrPlugin(
 						lastFailure: null,
 						duplicateFailureCount: 0,
 						repeatHintEmitted: false,
+						commentSpillStreak: 0,
 						budgetHitStreak: 0,
 						envEpoch: state.envEpoch,
 					},
@@ -1780,6 +1813,7 @@ export function ctxSnrPlugin(
 								budgetHitStreak: 0,
 								extraContinueUsed: false,
 								repeatHintEmitted: false,
+								commentSpillStreak: 0,
 								duplicateFailureCount: 0,
 								lastFailure: null,
 							},
@@ -1813,6 +1847,7 @@ export function ctxSnrPlugin(
 								budgetHitStreak: 0,
 								extraContinueUsed: false,
 								repeatHintEmitted: false,
+								commentSpillStreak: 0,
 								duplicateFailureCount: 0,
 								lastFailure: null,
 							},
