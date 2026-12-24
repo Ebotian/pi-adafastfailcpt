@@ -167,7 +167,8 @@ export type EpochSkipReason =
 	| "insufficient_reclaimable"
 	| "insufficient_net_reclaim"
 	| "spill_failed"
-	| "turn_not_continuing";
+	| "turn_not_continuing"
+	| "deadline_imminent";
 
 export interface EvictionCandidate {
 	readonly entryId: string;
@@ -1310,7 +1311,13 @@ export function selectEpochActions(opts: {
 		}
 	}
 
-	const currentTok = Math.max(reconstructedTok, opts.reportedCtxTok ?? 0);
+	const hasReportedTok =
+		opts.reportedCtxTok !== undefined &&
+		Number.isFinite(opts.reportedCtxTok) &&
+		opts.reportedCtxTok > 0;
+	const currentTok = hasReportedTok
+		? (opts.reportedCtxTok as number)
+		: reconstructedTok;
 	if (currentTok < opts.band.triggerTok) {
 		return {
 			triggered: false,
@@ -1328,6 +1335,13 @@ export function selectEpochActions(opts: {
 			skipReason: "below_trigger",
 		};
 	}
+
+	// When rhoHat over-estimated history tokens relative to authoritative provider usage,
+	// down-calibrate per-entry reclaim accounting by currentTok / reconstructedTok.
+	const estRho =
+		hasReportedTok && reconstructedTok > currentTok && reconstructedTok > 0
+			? rhoHat * (currentTok / reconstructedTok)
+			: rhoHat;
 
 	const recentWindowText = recentActionTexts.slice(-4).join("\n");
 	const toolCandidates: EvictionCandidate[] = [];
@@ -1415,7 +1429,7 @@ export function selectEpochActions(opts: {
 		) {
 			const hasThink = primary.content.some((b) => b.type === "thinking");
 			if (hasThink) {
-				const est = estimateMsgTokens(primary, rhoHat);
+				const est = estimateMsgTokens(primary, estRho);
 				if (est.thinking > 0) {
 					const kept = primary.content
 						.filter((b) => b.type !== "thinking")
@@ -1425,7 +1439,7 @@ export function selectEpochActions(opts: {
 							? kept
 							: [{ type: "text", text: "[thinking compacted]" }];
 					const actualThinkReclaim =
-						est.total - estimateBlocksTokens(strippedContent, rhoHat);
+						est.total - estimateBlocksTokens(strippedContent, estRho);
 					if (actualThinkReclaim > 0) {
 						thinkCandidates.push({
 							entryId: entry.sourceEntry.id,
@@ -1481,7 +1495,7 @@ export function selectEpochActions(opts: {
 					const isAlreadyBlockTombstone =
 						blockPtr !== null && !block.text.includes("\n---slice---\n");
 					if (isAlreadyBlockTombstone) continue;
-					const blockTok = Math.ceil(block.text.length * rhoHat);
+					const blockTok = Math.ceil(block.text.length * estRho);
 					if (blockTok < policy.minToolTok) continue;
 					const blockReclaim = Math.max(0, blockTok - TOMBSTONE_EST_TOK);
 					if (blockReclaim <= 0) continue;
@@ -1548,7 +1562,7 @@ export function selectEpochActions(opts: {
 				existingPtr !== null && !rawText.includes("\n---slice---\n");
 			if (isAlreadyTombstone) continue;
 
-			const estTok = estimateMsgTokens(primary, rhoHat).total;
+			const estTok = estimateMsgTokens(primary, estRho).total;
 			if (estTok < policy.minToolTok) continue;
 
 			const gzRatio = existingPtr
@@ -1675,7 +1689,7 @@ export function selectEpochActions(opts: {
 					const blockUniq = computeUniqLineRatio(blockText);
 					const blockH = computeEffectiveEntropy(blockGz, blockUniq);
 					const blockAnchors = extractGenericAnchors(blockText, 12, extra);
-					const blockTok = Math.ceil(blockText.length * rhoHat);
+					const blockTok = Math.ceil(blockText.length * estRho);
 					const built = buildCtxPtrRecord({
 						rawData: blockText,
 						turnIndex: cand.turn,
@@ -1702,8 +1716,8 @@ export function selectEpochActions(opts: {
 					blockPtr = built.record;
 				}
 				const tombstoneText = formatTombstone(blockPtr);
-				const beforeTok = Math.ceil(blockText.length * rhoHat);
-				const afterTok = Math.ceil(tombstoneText.length * rhoHat);
+				const beforeTok = Math.ceil(blockText.length * estRho);
+				const afterTok = Math.ceil(tombstoneText.length * estRho);
 				const blockNet = beforeTok - afterTok;
 				if (blockNet <= 0) {
 					removeSpillFile(writtenHostPath);
@@ -1765,7 +1779,7 @@ export function selectEpochActions(opts: {
 		const beforeTok = cand.tokens;
 		const afterTok = estimateBlocksTokens(
 			[{ type: "text", text: tombstoneText }],
-			rhoHat,
+			estRho,
 		);
 		const actualReclaim = beforeTok - afterTok;
 		if (actualReclaim <= 0) {
@@ -1807,7 +1821,7 @@ export function selectEpochActions(opts: {
 		epoch: nextEpoch,
 		entries: opts.entries,
 		compactedPtrs,
-		rhoHat,
+		rhoHat: estRho,
 		extraPatterns: extra,
 		trustedExistingPtrs: new Set(compactedPtrs),
 		...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
@@ -1823,7 +1837,7 @@ export function selectEpochActions(opts: {
 		content: JSON.stringify(stateAnchor),
 		display: false,
 	};
-	const anchorTok = Math.ceil(stateAnchorEntry.content.length * rhoHat);
+	const anchorTok = Math.ceil(stateAnchorEntry.content.length * estRho);
 	const netReclaimedTok = rawEditsReclaimedTok - anchorTok;
 	if (netReclaimedTok <= 0 || netReclaimedTok < opts.band.minReclaimTok) {
 		for (const f of createdFiles) removeSpillFile(f);
@@ -2023,10 +2037,11 @@ export function planTurnBoundary(opts: {
 		opts.forcePruneThinking === true,
 	);
 
+	const nowMs = opts.nowMs ?? Date.now();
 	const wrapupDecision = evaluateNlWrapup({
 		state: opts.nlState ?? { phase: "ACTIVE", incidentRecoveries: 0 },
 		message: opts.message,
-		nowMs: opts.nowMs ?? Date.now(),
+		nowMs,
 		...(opts.sessionDeadlineSec !== undefined
 			? { sessionDeadlineSec: opts.sessionDeadlineSec }
 			: {}),
@@ -2037,42 +2052,65 @@ export function planTurnBoundary(opts: {
 		...(opts.turnFacts ? { turnFacts: opts.turnFacts } : {}),
 	});
 
+	let deadlineImminent = wrapupDecision.state.phase !== "ACTIVE";
+	if (
+		!deadlineImminent &&
+		opts.sessionDeadlineSec !== undefined &&
+		Number.isFinite(opts.sessionDeadlineSec) &&
+		opts.sessionDeadlineSec > 0 &&
+		opts.sessionStartMs !== undefined &&
+		Number.isFinite(opts.sessionStartMs)
+	) {
+		const remainingSec =
+			opts.sessionDeadlineSec - (nowMs - opts.sessionStartMs) / 1000;
+		const guardWindowSec = Math.min(180, opts.sessionDeadlineSec * 0.25);
+		if (remainingSec <= guardWindowSec) {
+			deadlineImminent = true;
+		}
+	}
+	const emergencyOverflow =
+		obs.band.policy.contextWindow > 0 &&
+		opts.currentTok / obs.band.policy.contextWindow >= 0.9;
+
 	const shouldRunEpoch = opts.willContinue === true || wrapupDecision.continue;
-	const compactionPlan = shouldRunEpoch
-		? selectEpochActions({
-				entries: opts.entries,
-				epoch: opts.epoch,
-				band: obs.band,
-				reportedCtxTok: opts.currentTok,
-				...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
-				...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
-				...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-				...(opts.flat !== undefined ? { flat: opts.flat } : {}),
-				...(opts.extraAnchorPatterns
-					? { extraAnchorPatterns: opts.extraAnchorPatterns }
-					: {}),
-				...(opts.skipDiskWrite !== undefined
-					? { skipDiskWrite: opts.skipDiskWrite }
-					: {}),
-				...(opts.forcePruneThinking !== undefined
-					? { forcePruneThinking: opts.forcePruneThinking }
-					: {}),
-			})
-		: {
-				triggered: false,
-				epoch: opts.epoch,
-				currentTok: opts.currentTok,
-				projectedTok: opts.currentTok,
-				reclaimableTok: 0,
-				reclaimedTok: 0,
-				edits: [],
-				stateAnchorEntry: null,
-				stateAnchor: null,
-				evictedToolIds: [],
-				strippedThinkIds: [],
-				compactedPtrs: [],
-				skipReason: "turn_not_continuing" as const,
-			};
+	const compactionPlan =
+		shouldRunEpoch && (!deadlineImminent || emergencyOverflow)
+			? selectEpochActions({
+					entries: opts.entries,
+					epoch: opts.epoch,
+					band: obs.band,
+					reportedCtxTok: opts.currentTok,
+					...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
+					...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
+					...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+					...(opts.flat !== undefined ? { flat: opts.flat } : {}),
+					...(opts.extraAnchorPatterns
+						? { extraAnchorPatterns: opts.extraAnchorPatterns }
+						: {}),
+					...(opts.skipDiskWrite !== undefined
+						? { skipDiskWrite: opts.skipDiskWrite }
+						: {}),
+					...(opts.forcePruneThinking !== undefined
+						? { forcePruneThinking: opts.forcePruneThinking }
+						: {}),
+				})
+			: {
+					triggered: false,
+					epoch: opts.epoch,
+					currentTok: opts.currentTok,
+					projectedTok: opts.currentTok,
+					reclaimableTok: 0,
+					reclaimedTok: 0,
+					edits: [],
+					stateAnchorEntry: null,
+					stateAnchor: null,
+					evictedToolIds: [],
+					strippedThinkIds: [],
+					compactedPtrs: [],
+					skipReason: (shouldRunEpoch
+						? "deadline_imminent"
+						: "turn_not_continuing") as EpochSkipReason,
+				};
 
 	const existingEditIds = new Set(compactionPlan.edits.map((e) => e.targetId));
 	const failedTurnEdit = planFailedTurnEdit({
