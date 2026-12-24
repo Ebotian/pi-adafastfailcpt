@@ -1,7 +1,12 @@
 // L1: Deterministic receipt classification, bounded incident progression,
 // and single-line action selection. Module deps: wire ONLY.
 
-import { type FormattedHint, formatHint, type HintCode } from "../core/hint.ts";
+import {
+	type FormattedHint,
+	formatHint,
+	type HintCode,
+	type PartialCause,
+} from "../core/hint.ts";
 
 export const MAX_BATCH_CALLS = 32;
 export const MAX_SEEN_EVENT_IDS = 32;
@@ -25,12 +30,15 @@ export interface ResultFact {
 	readonly toolName?: string;
 	readonly isError: boolean;
 	readonly hostRejectedNotRun?: boolean;
+	readonly blockedByGate?: boolean;
 	readonly executed?: boolean;
 	readonly hasExecutionEvidence?: boolean;
 	readonly hasSideEffects?: boolean;
 	readonly nestedCompletedCount?: number;
 	readonly nestedFailedIndex?: number;
+	readonly partialCause?: PartialCause;
 	readonly savedCallIndex?: number;
+	readonly hasSavedResult?: boolean;
 	readonly hostAlreadyGaveNextAction?: boolean;
 	readonly hostAlreadyReportedNotRun?: boolean;
 }
@@ -55,6 +63,7 @@ export interface BatchReceipt {
 	readonly status: BatchReceiptStatus;
 	readonly itemStatuses: readonly ItemExecStatus[];
 	readonly primaryTool: string;
+	readonly partialCause: PartialCause | undefined;
 	readonly finishedCount: number | undefined;
 	readonly failedIndex: number | undefined;
 	readonly savedCallIndex: number | undefined;
@@ -139,6 +148,7 @@ export interface ProgressUpdate {
 export interface ActionChoice {
 	readonly kind: HintCode;
 	readonly tool: string;
+	readonly partialCause: PartialCause | undefined;
 	readonly nextPhase: IncidentPhase;
 	readonly nextTruncStreak: number;
 	readonly needsRecovery: boolean;
@@ -379,6 +389,7 @@ export function resolveReceipt(input: {
 			status: "text_only",
 			itemStatuses: [],
 			primaryTool: "",
+			partialCause: undefined,
 			finishedCount: undefined,
 			failedIndex: undefined,
 			savedCallIndex: undefined,
@@ -394,6 +405,7 @@ export function resolveReceipt(input: {
 			status: "unknown",
 			itemStatuses: matched.pairs.map(() => "unknown" as const),
 			primaryTool,
+			partialCause: undefined,
 			finishedCount: undefined,
 			failedIndex: undefined,
 			savedCallIndex: undefined,
@@ -412,6 +424,7 @@ export function resolveReceipt(input: {
 	let savedCallIndex: number | undefined;
 	let finishedCount: number | undefined;
 	let failedIndex: number | undefined;
+	let partialCause: PartialCause | undefined;
 	let hostReportedNotRun = true;
 	let hostGaveNext = false;
 
@@ -441,7 +454,9 @@ export function resolveReceipt(input: {
 			if (
 				st === "executed" &&
 				!pair.result.isError &&
-				savedCallIndex === undefined
+				savedCallIndex === undefined &&
+				(pair.result.savedCallIndex !== undefined ||
+					pair.result.hasSavedResult === true)
 			) {
 				savedCallIndex = pair.result.savedCallIndex ?? i + 1;
 			}
@@ -453,6 +468,7 @@ export function resolveReceipt(input: {
 			) {
 				finishedCount = pair.result.nestedCompletedCount;
 				failedIndex = pair.result.nestedFailedIndex;
+				partialCause = pair.result.partialCause ?? "timeout";
 			}
 		} else {
 			hostReportedNotRun = false;
@@ -464,6 +480,7 @@ export function resolveReceipt(input: {
 			status: "unknown",
 			itemStatuses,
 			primaryTool,
+			partialCause: undefined,
 			finishedCount: undefined,
 			failedIndex: undefined,
 			savedCallIndex,
@@ -479,6 +496,7 @@ export function resolveReceipt(input: {
 			status: "skipped",
 			itemStatuses,
 			primaryTool,
+			partialCause: undefined,
 			finishedCount: undefined,
 			failedIndex: undefined,
 			savedCallIndex: undefined,
@@ -495,15 +513,26 @@ export function resolveReceipt(input: {
 	) {
 		let derivedFinished = finishedCount;
 		let derivedFailed = failedIndex;
+		const firstNonExec = itemStatuses.findIndex((s) => s !== "executed");
 		if (derivedFinished === undefined && executedCount > 0) {
 			derivedFinished = executedCount;
-			const firstNonExec = itemStatuses.findIndex((s) => s !== "executed");
 			if (firstNonExec >= 0) derivedFailed = firstNonExec + 1;
+		}
+		if (partialCause === undefined && executedCount > 0 && skippedCount > 0) {
+			const firstSkippedPair =
+				firstNonExec >= 0 ? matched.pairs[firstNonExec] : undefined;
+			partialCause =
+				input.stopReason === "length"
+					? "truncated"
+					: firstSkippedPair?.result?.blockedByGate === true
+						? "blocked"
+						: "truncated";
 		}
 		return {
 			status: "partial",
 			itemStatuses,
 			primaryTool,
+			partialCause,
 			finishedCount: derivedFinished,
 			failedIndex: derivedFailed,
 			savedCallIndex,
@@ -518,6 +547,7 @@ export function resolveReceipt(input: {
 		status: "executed",
 		itemStatuses,
 		primaryTool,
+		partialCause: undefined,
 		finishedCount: undefined,
 		failedIndex: undefined,
 		savedCallIndex,
@@ -623,6 +653,7 @@ export function chooseAction(input: {
 	const { state, facts, receipt, progress } = input;
 	const base = {
 		tool: receipt.primaryTool,
+		partialCause: undefined as PartialCause | undefined,
 		nextPhase: state.phase,
 		nextTruncStreak: state.truncStreak,
 		needsRecovery: false,
@@ -694,9 +725,22 @@ export function chooseAction(input: {
 
 	// 2. Partial execution or unknown execution status blocks blind retry.
 	if (receipt.status === "partial") {
+		if (
+			receipt.partialCause === "blocked" &&
+			receipt.hostAlreadyGaveNextAction
+		) {
+			return {
+				...base,
+				kind: "exec_partial",
+				partialCause: "blocked",
+				needsRecovery: false,
+				allowExtraContinue: false,
+			};
+		}
 		return {
 			...base,
 			kind: "exec_partial",
+			partialCause: receipt.partialCause,
 			needsRecovery: true,
 			allowExtraContinue: true,
 		};
@@ -848,6 +892,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 			status: facts.calls.length === 0 ? "text_only" : "unknown",
 			itemStatuses: [],
 			primaryTool: facts.calls[0]?.toolName ?? "",
+			partialCause: undefined,
 			finishedCount: undefined,
 			failedIndex: undefined,
 			savedCallIndex: undefined,
@@ -868,6 +913,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 		const noopAction: ActionChoice = {
 			kind: "none",
 			tool: "",
+			partialCause: undefined,
 			nextPhase: state.phase,
 			nextTruncStreak: state.truncStreak,
 			needsRecovery: false,
@@ -916,6 +962,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 	const hint = formatHint({
 		kind: action.kind,
 		tool: action.tool,
+		...(action.partialCause ? { partialCause: action.partialCause } : {}),
 		...(action.finishedCount !== undefined
 			? { finishedCount: action.finishedCount }
 			: {}),

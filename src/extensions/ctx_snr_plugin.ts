@@ -895,6 +895,7 @@ function collectTurnFacts(
 			detailsRec?.notExecuted === true ||
 			detailsRec?.rejectedNotRun === true ||
 			hasLengthRejectionShape;
+		let blockedByGate = false;
 		const hostAlreadyReportedNotRun = hasLengthRejectionShape;
 		let hostAlreadyGaveNextAction =
 			detailsRec?.hostAlreadyGaveNextAction === true ||
@@ -912,7 +913,11 @@ function collectTurnFacts(
 
 		if (detailsRec?.blocked === true || structRec?.blocked === true) {
 			hostRejectedNotRun = true;
+			blockedByGate = true;
 			const diagSrc = detailsRec ?? structRec;
+			if (typeof diagSrc?.fix === "string" && diagSrc.fix.trim().length > 0) {
+				hostAlreadyGaveNextAction = true;
+			}
 			const code = typeof diagSrc?.code === "string" ? diagSrc.code : "";
 			const line =
 				typeof diagSrc?.line === "number" && Number.isInteger(diagSrc.line)
@@ -949,6 +954,13 @@ function collectTurnFacts(
 					const parsed = JSON.parse(firstLine) as Record<string, unknown>;
 					if (parsed.blocked === true) {
 						hostRejectedNotRun = true;
+						blockedByGate = true;
+						if (
+							typeof parsed.fix === "string" &&
+							parsed.fix.trim().length > 0
+						) {
+							hostAlreadyGaveNextAction = true;
+						}
 						const code = typeof parsed.code === "string" ? parsed.code : "";
 						const line =
 							typeof parsed.line === "number" && Number.isInteger(parsed.line)
@@ -989,8 +1001,10 @@ function collectTurnFacts(
 
 		let nestedCompletedCount: number | undefined;
 		let nestedFailedIndex: number | undefined;
+		let nestedPartialCause: "timeout" | "error" | undefined;
 		if (Array.isArray(detailsRec?.calls)) {
 			let okCnt = 0;
+			let firstTimeoutIdx: number | undefined;
 			let firstErrIdx: number | undefined;
 			for (let cIdx = 0; cIdx < detailsRec.calls.length; cIdx += 1) {
 				const nc = detailsRec.calls[cIdx];
@@ -999,27 +1013,61 @@ function collectTurnFacts(
 				if (rec.status === "ok") {
 					okCnt += 1;
 				} else if (
-					(rec.status === "error" ||
-						rec.status === "timeout" ||
-						rec.status === "unfinished") &&
-					firstErrIdx === undefined
+					(rec.status === "timeout" || rec.status === "unfinished") &&
+					firstTimeoutIdx === undefined
 				) {
+					firstTimeoutIdx = cIdx + 1;
+				} else if (rec.status === "error" && firstErrIdx === undefined) {
 					firstErrIdx = cIdx + 1;
 				}
 			}
-			if (okCnt > 0) nestedCompletedCount = okCnt;
-			if (firstErrIdx !== undefined) nestedFailedIndex = firstErrIdx;
-		}
-		if (
+			if (
+				typeof detailsRec?.total_calls === "number" &&
+				typeof detailsRec?.failed_index === "number"
+			) {
+				nestedCompletedCount = Math.max(okCnt, detailsRec.failed_index - 1);
+				nestedFailedIndex = detailsRec.failed_index;
+				nestedPartialCause = "timeout";
+			} else if (
+				okCnt > 0 &&
+				firstTimeoutIdx !== undefined &&
+				firstTimeoutIdx > okCnt
+			) {
+				nestedCompletedCount = okCnt;
+				nestedFailedIndex = firstTimeoutIdx;
+				nestedPartialCause = "timeout";
+			} else if (
+				isError &&
+				okCnt > 0 &&
+				firstErrIdx !== undefined &&
+				firstErrIdx > okCnt
+			) {
+				nestedCompletedCount = okCnt;
+				nestedFailedIndex = firstErrIdx;
+				nestedPartialCause = /Script timed out|"timed_out"\s*:\s*true/i.test(
+					txt,
+				)
+					? "timeout"
+					: "error";
+			}
+		} else if (
 			typeof detailsRec?.total_calls === "number" &&
 			typeof detailsRec?.failed_index === "number"
 		) {
-			nestedCompletedCount = Math.max(
-				nestedCompletedCount ?? 0,
-				detailsRec.failed_index - 1,
-			);
+			nestedCompletedCount = Math.max(0, detailsRec.failed_index - 1);
 			nestedFailedIndex = detailsRec.failed_index;
+			nestedPartialCause = "timeout";
 		}
+
+		const explicitSavedCallIndex =
+			typeof detailsRec?.savedCallIndex === "number" &&
+			Number.isInteger(detailsRec.savedCallIndex) &&
+			detailsRec.savedCallIndex >= 1
+				? detailsRec.savedCallIndex
+				: undefined;
+		const hasSavedResult =
+			detailsRec?.verifiedArtifact === true ||
+			structRec?.verifiedArtifact === true;
 
 		if (
 			detailsRec?.verifiedArtifact === true ||
@@ -1061,10 +1109,16 @@ function collectTurnFacts(
 			...(toolName ? { toolName } : {}),
 			isError,
 			...(hostRejectedNotRun ? { hostRejectedNotRun: true } : {}),
+			...(blockedByGate ? { blockedByGate: true } : {}),
 			...(executed !== undefined ? { executed } : {}),
 			...(hasExecutionEvidence ? { hasExecutionEvidence: true } : {}),
 			...(nestedCompletedCount !== undefined ? { nestedCompletedCount } : {}),
 			...(nestedFailedIndex !== undefined ? { nestedFailedIndex } : {}),
+			...(nestedPartialCause ? { partialCause: nestedPartialCause } : {}),
+			...(explicitSavedCallIndex !== undefined
+				? { savedCallIndex: explicitSavedCallIndex }
+				: {}),
+			...(hasSavedResult ? { hasSavedResult: true } : {}),
 			...(hostAlreadyReportedNotRun ? { hostAlreadyReportedNotRun: true } : {}),
 			...(hostAlreadyGaveNextAction ? { hostAlreadyGaveNextAction: true } : {}),
 		});

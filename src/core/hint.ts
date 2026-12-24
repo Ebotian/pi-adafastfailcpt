@@ -29,11 +29,14 @@ export type RestrictedToolName =
 	| "find"
 	| "cm_pty";
 
+export type PartialCause = "timeout" | "truncated" | "blocked" | "error";
+
 export type SyntaxFixCode = "" | "unclosed_string" | "missing_brace" | "syntax";
 
 export interface HintRawFields {
 	readonly kind?: HintCode;
 	readonly tool?: string;
+	readonly partialCause?: PartialCause;
 	readonly finishedCount?: number;
 	readonly failedIndex?: number;
 	readonly savedCallIndex?: number;
@@ -51,6 +54,7 @@ export interface HintRawFields {
 export interface EncodedHintFields {
 	readonly kind: HintCode;
 	readonly tool: RestrictedToolName;
+	readonly partialCause: PartialCause | "";
 	readonly finishedCount: number | undefined;
 	readonly failedIndex: number | undefined;
 	readonly savedCallIndex: number | undefined;
@@ -106,6 +110,13 @@ const VALID_FIX_CODES = new Set<string>([
 	"syntax",
 ]);
 
+const VALID_PARTIAL_CAUSES = new Set<string>([
+	"timeout",
+	"truncated",
+	"blocked",
+	"error",
+]);
+
 export function encodeFields(raw: HintRawFields): EncodedHintFields {
 	const kind: HintCode =
 		typeof raw.kind === "string" && VALID_KINDS.has(raw.kind)
@@ -114,6 +125,11 @@ export function encodeFields(raw: HintRawFields): EncodedHintFields {
 	const tool: RestrictedToolName =
 		typeof raw.tool === "string" && VALID_TOOLS.has(raw.tool)
 			? (raw.tool as RestrictedToolName)
+			: "";
+	const partialCause: PartialCause | "" =
+		typeof raw.partialCause === "string" &&
+		VALID_PARTIAL_CAUSES.has(raw.partialCause)
+			? (raw.partialCause as PartialCause)
 			: "";
 
 	let finishedCount: number | undefined;
@@ -178,6 +194,7 @@ export function encodeFields(raw: HintRawFields): EncodedHintFields {
 	return {
 		kind,
 		tool,
+		partialCause,
 		finishedCount,
 		failedIndex,
 		savedCallIndex,
@@ -304,10 +321,27 @@ export function formatHint(raw: HintRawFields): FormattedHint {
 				f.failedIndex !== undefined &&
 				f.failedIndex > f.finishedCount
 			) {
-				variants = [
-					`${f.finishedCount} calls finished. Call ${f.failedIndex} timed out. Keep results 1-${f.finishedCount}. Check call ${f.failedIndex} only.`,
-					`Check call ${f.failedIndex} only.`,
-				];
+				if (f.partialCause === "truncated") {
+					variants = [
+						`${f.finishedCount} calls finished. Call ${f.failedIndex} not run. Keep results 1-${f.finishedCount}. Check call ${f.failedIndex} only.`,
+						`Check call ${f.failedIndex} only.`,
+					];
+				} else if (f.partialCause === "blocked") {
+					variants = [
+						`${f.finishedCount} calls finished. Call ${f.failedIndex} blocked. Keep results 1-${f.finishedCount}. Fix call ${f.failedIndex} only.`,
+						`Fix call ${f.failedIndex} only.`,
+					];
+				} else if (f.partialCause === "error") {
+					variants = [
+						`${f.finishedCount} calls finished. Call ${f.failedIndex} failed. Keep results 1-${f.finishedCount}. Check call ${f.failedIndex} only.`,
+						`Check call ${f.failedIndex} only.`,
+					];
+				} else {
+					variants = [
+						`${f.finishedCount} calls finished. Call ${f.failedIndex} timed out. Keep results 1-${f.finishedCount}. Check call ${f.failedIndex} only.`,
+						`Check call ${f.failedIndex} only.`,
+					];
+				}
 			} else {
 				variants = [
 					"Partial execution. Check only the unfinished call before retrying.",

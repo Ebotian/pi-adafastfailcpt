@@ -389,4 +389,271 @@ describe("shadow/assist mode, failed turn folding, mid-log snippet & plugin hook
 		expect(state.lastTurnStreamObs?.deltaCount).toBe(1);
 		expect(JSON.stringify(appended)).not.toContain("SECRET_RAW_DELTA_TEXT");
 	});
+
+	test("partial execution cause disambiguation & verified saved result gating", () => {
+		const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+		const api: Parameters<typeof ctxSnrPlugin>[0] = {
+			on: (ev, fn) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn as (...args: unknown[]) => unknown);
+				handlers.set(ev, list);
+			},
+			registerFlag: () => {},
+			getFlag: () => undefined,
+			appendEntry: () => {},
+		};
+		const model = {
+			provider: "llama.cpp",
+			id: "local",
+			contextWindow: 131_072,
+		};
+		const state = ctxSnrPlugin(api, {
+			assistMode: "assist",
+			model,
+			sessionStartMs: Date.now() - 950,
+			hardCaps: { sessionDeadlineSec: 10 },
+		});
+		const emit = (ev: string, payload: unknown) => {
+			let last: unknown;
+			for (const fn of handlers.get(ev) ?? []) last = fn(payload, { model });
+			return last;
+		};
+		emit("session_start", {});
+
+		// 1. Completed codemode (!isError) with write(ok) + bash(error) is executed, NOT partial timeout.
+		const normalRes = emit("turn_end", {
+			outcome: "completed",
+			messageEntryId: "m_exec",
+			toolResultEntryIds: ["r_exec"],
+			message: {
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "toolCall",
+						id: "c1",
+						name: "codemode",
+						arguments: { code: "x" },
+					},
+				],
+			},
+			toolResults: [
+				{
+					toolCallId: "c1",
+					toolName: "codemode",
+					isError: false,
+					content: [
+						{ type: "text", text: "Script completed\nOutput:\nTraceback" },
+					],
+					details: {
+						calls: [
+							{ id: "c1/1", name: "write", status: "ok", durationMs: 40 },
+							{ id: "c1/2", name: "bash", status: "error", durationMs: 50 },
+						],
+					},
+				},
+			],
+			entries: [],
+			continue: false,
+			context: { contextEntries: [] },
+		});
+		expect(normalRes).toBeUndefined();
+		expect(state.lastIncidentStep?.receipt.status).toBe("executed");
+
+		// 2. Parallel [codemode ok, codemode blocked with fix] => partial(blocked) & 0 hints.
+		const blockedRes = emit("turn_end", {
+			outcome: "completed",
+			messageEntryId: "m_blk",
+			toolResultEntryIds: ["r_b1", "r_b2"],
+			message: {
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "toolCall",
+						id: "cb1",
+						name: "codemode",
+						arguments: { code: "a" },
+					},
+					{
+						type: "toolCall",
+						id: "cb2",
+						name: "codemode",
+						arguments: { code: "b" },
+					},
+				],
+			},
+			toolResults: [
+				{
+					toolCallId: "cb1",
+					toolName: "codemode",
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+					details: { calls: [{ name: "bash", status: "ok" }] },
+				},
+				{
+					toolCallId: "cb2",
+					toolName: "codemode",
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								blocked: true,
+								code: "E101",
+								fix: "remove sleep",
+							}),
+						},
+					],
+				},
+			],
+			entries: [],
+			continue: false,
+			context: { contextEntries: [] },
+		});
+		expect(blockedRes).toBeUndefined();
+		expect(state.lastIncidentStep?.receipt.status).toBe("partial");
+		expect(state.lastIncidentStep?.receipt.partialCause).toBe("blocked");
+
+		// 3. Parallel [read ok, write length-truncated] => partial(truncated), never "timed out".
+		const truncPartial = resolveReceipt({
+			calls: [
+				{ callId: "p1", toolName: "read", hasArgs: true },
+				{ callId: "p2", toolName: "write", hasArgs: false },
+			],
+			results: [
+				{ callId: "p1", toolName: "read", isError: false, executed: true },
+				{
+					callId: "p2",
+					toolName: "write",
+					isError: true,
+					hostRejectedNotRun: true,
+				},
+			],
+			stopReason: "length",
+			trustedSource: true,
+		});
+		expect(truncPartial.status).toBe("partial");
+		expect(truncPartial.partialCause).toBe("truncated");
+		const truncHint = formatHint({
+			kind: "exec_partial",
+			partialCause: truncPartial.partialCause,
+			finishedCount: truncPartial.finishedCount,
+			failedIndex: truncPartial.failedIndex,
+		});
+		expect(truncHint.text).toContain("not run");
+		expect(truncHint.text).not.toContain("timed out");
+
+		// 4. Aborted codemode (isError: true, non-timeout) after 1 ok call => partial(error).
+		const errPartial = emit("turn_end", {
+			outcome: "completed",
+			messageEntryId: "m_err",
+			toolResultEntryIds: ["r_err"],
+			message: {
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "toolCall",
+						id: "ce1",
+						name: "codemode",
+						arguments: { code: "x" },
+					},
+				],
+			},
+			toolResults: [
+				{
+					toolCallId: "ce1",
+					toolName: "codemode",
+					isError: true,
+					content: [
+						{ type: "text", text: "Script failed\nScript error:\nTypeError" },
+					],
+					details: {
+						calls: [
+							{ id: "ce1/1", name: "write", status: "ok", durationMs: 20 },
+							{ id: "ce1/2", name: "cm_pty", status: "error", durationMs: 10 },
+						],
+					},
+				},
+			],
+			entries: [],
+			continue: false,
+			context: { contextEntries: [] },
+		}) as { entries: Array<{ content: string }> };
+		expect(errPartial.entries[0]?.content).toContain("Call 2 failed.");
+		expect(errPartial.entries[0]?.content).not.toContain("timed out");
+
+		// 5. Deadline on ordinary non-error call must NOT claim "saved result from call 1".
+		const dlState: IncidentState = {
+			phase: "ACTIVE",
+			truncStreak: 0,
+			budgetHitStreak: 0,
+			extraContinueUsed: false,
+			repeatHintEmitted: false,
+			duplicateFailureCount: 0,
+			lastFailure: null,
+			envEpoch: 0,
+			seenEventIds: [],
+			lastBranchId: "main",
+		};
+		const dlOrdinary = stepIncident({
+			state: dlState,
+			facts: {
+				sessionId: "s_dl",
+				branchId: "main",
+				messageEntryId: "m_dl1",
+				outcome: "completed",
+				stopReason: "toolUse",
+				trustedSource: true,
+				trustedBudgetHit: false,
+				willContinue: true,
+				externalContinue: false,
+				nowMs: 9_000,
+				sessionStartMs: 0,
+				sessionDeadlineSec: 10,
+				calls: [{ callId: "c1", toolName: "codemode", hasArgs: true }],
+				results: [{ callId: "c1", toolName: "codemode", isError: false }],
+			},
+		});
+		expect(dlOrdinary.hint.text).toBe(
+			"1s left. Use verified results. Finish now.",
+		);
+		expect(dlOrdinary.hint.text).not.toContain("call 1");
+
+		// Verified savedCallIndex / hasSavedResult still emits call N.
+		const dlSaved = stepIncident({
+			state: dlState,
+			facts: {
+				sessionId: "s_dl",
+				branchId: "main",
+				messageEntryId: "m_dl2",
+				outcome: "completed",
+				stopReason: "toolUse",
+				trustedSource: true,
+				trustedBudgetHit: false,
+				willContinue: true,
+				externalContinue: false,
+				nowMs: 9_000,
+				sessionStartMs: 0,
+				sessionDeadlineSec: 10,
+				calls: [
+					{ callId: "c1", toolName: "read", hasArgs: true },
+					{ callId: "c2", toolName: "bash", hasArgs: true },
+				],
+				results: [
+					{ callId: "c1", toolName: "read", isError: false },
+					{
+						callId: "c2",
+						toolName: "bash",
+						isError: false,
+						hasSavedResult: true,
+					},
+				],
+			},
+		});
+		expect(dlSaved.hint.text).toBe(
+			"1s left. Use the saved result from call 2. Finish now.",
+		);
+	});
 });
