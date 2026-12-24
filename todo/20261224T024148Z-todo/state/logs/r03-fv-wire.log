@@ -1,0 +1,2 @@
+{"tier":"fv","case":"wire","samples":3107,"metrics":{"hint_sha256":"fb5763a794ada820f4e92ec083599fd202d5a342ca7a66812dc76a650a26fc5d","lemmas_unsat":2,"exhaustive_budget_cases":3103}}
+{"qa_ok":true,"tier":"fv","case":"wire","ts":"20261224T033210Z","head":"30421aa60d1eb358fafd0921704d993dca718b3d","samples":3107,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"hint_sha256":"fb5763a794ada820f4e92ec083599fd202d5a342ca7a66812dc76a650a26fc5d","lemmas_unsat":2,"exhaustive_budget_cases":3103}}

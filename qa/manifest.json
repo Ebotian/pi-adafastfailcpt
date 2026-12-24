@@ -145,7 +145,11 @@
 			"ring",
 			"risk",
 			"process",
-			"graphs"
+			"graphs",
+			"receipt",
+			"incident",
+			"wire",
+			"progress"
 		],
 		"live": [
 			"harness",
@@ -166,7 +170,17 @@
 			"graphs",
 			"package",
 			"budgets",
-			"baseline"
+			"baseline",
+			"receipt",
+			"incident",
+			"wire",
+			"progress",
+			"facts",
+			"projection2",
+			"adapter",
+			"paired",
+			"compat",
+			"observe"
 		]
 	},
 	"reqCaseMap": {

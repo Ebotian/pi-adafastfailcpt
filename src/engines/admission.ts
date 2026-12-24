@@ -304,6 +304,7 @@ export interface AdmitToolInput {
 	readonly flat?: boolean;
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly extraErrorRx?: RegExp;
+	readonly errorByteRange?: { readonly start: number; readonly end: number };
 	readonly skipDiskWrite?: boolean;
 }
 
@@ -374,6 +375,7 @@ export function assembleSpillView(opts: {
 	readonly shouldFold: boolean;
 	readonly extraPatterns?: readonly RegExp[];
 	readonly extraErrorRx?: RegExp;
+	readonly errorByteRange?: { readonly start: number; readonly end: number };
 }): string {
 	const headerBytes = Buffer.byteLength(opts.headerLine, "utf8");
 	const sepBytes = Buffer.byteLength(SLICE_SEP, "utf8");
@@ -382,6 +384,138 @@ export function assembleSpillView(opts: {
 		return opts.headerLine;
 	}
 	const omitBanner = `\n...[spilled ${opts.rawBytes}B -> ${opts.ptr}]...\n`;
+
+	const er = opts.errorByteRange;
+	if (
+		er &&
+		Number.isInteger(er.start) &&
+		Number.isInteger(er.end) &&
+		er.start >= 0 &&
+		er.end >= er.start &&
+		remainingBudget >= 256
+	) {
+		const rawBuf = Buffer.from(opts.rawText, "utf8");
+		if (er.end <= rawBuf.length && rawBuf.length > remainingBudget) {
+			const omitBytes = Buffer.byteLength(omitBanner, "utf8");
+			const baseAvail = remainingBudget - omitBytes;
+			const baseHead = Math.floor(baseAvail * 0.65);
+			const baseTail = baseAvail - baseHead;
+			const errBanner = "\n...[error_context]...\n";
+			const errBannerBytes = Buffer.byteLength(errBanner, "utf8");
+			const maxBlockBytes = Math.min(
+				384,
+				Math.max(0, Math.min(baseHead - 32, baseTail - 32) * 2),
+			);
+			const maxSnippetBytes = maxBlockBytes - errBannerBytes;
+
+			if (maxSnippetBytes >= 24) {
+				let errLineStart = Math.min(er.start, rawBuf.length);
+				while (errLineStart > 0 && rawBuf[errLineStart - 1] !== 0x0a) {
+					errLineStart -= 1;
+				}
+				let winStart = errLineStart;
+				if (winStart > 0) {
+					winStart -= 1;
+					while (winStart > 0 && rawBuf[winStart - 1] !== 0x0a) {
+						winStart -= 1;
+					}
+				}
+				let errLineEnd = Math.min(er.end, rawBuf.length);
+				while (errLineEnd < rawBuf.length && rawBuf[errLineEnd] !== 0x0a) {
+					errLineEnd += 1;
+				}
+				let winEnd = errLineEnd;
+				if (winEnd < rawBuf.length) {
+					winEnd += 1;
+					while (winEnd < rawBuf.length && rawBuf[winEnd] !== 0x0a) {
+						winEnd += 1;
+					}
+				}
+
+				const prelimYield = Math.floor(maxBlockBytes / 2);
+				const prelimHeadLimit = Math.max(0, baseHead - prelimYield);
+				const prelimTailLimit = Math.max(
+					0,
+					baseTail - (maxBlockBytes - prelimYield),
+				);
+				const tailBound = Math.max(0, rawBuf.length - prelimTailLimit);
+
+				// Deduplicate lines that already fall inside head or tail preview windows.
+				if (winStart < prelimHeadLimit) {
+					let nextLine = winStart;
+					while (nextLine < winEnd && nextLine < prelimHeadLimit) {
+						while (nextLine < winEnd && rawBuf[nextLine] !== 0x0a) {
+							nextLine += 1;
+						}
+						if (nextLine < winEnd && rawBuf[nextLine] === 0x0a) {
+							nextLine += 1;
+						}
+					}
+					winStart = nextLine;
+				}
+				if (winEnd > tailBound) {
+					let prevLine = winEnd;
+					while (prevLine > winStart && prevLine > tailBound) {
+						prevLine -= 1;
+						while (prevLine > winStart && rawBuf[prevLine - 1] !== 0x0a) {
+							prevLine -= 1;
+						}
+						if (prevLine > winStart && rawBuf[prevLine - 1] === 0x0a) {
+							prevLine -= 1;
+						}
+					}
+					winEnd = prevLine;
+				}
+
+				if (winStart < winEnd) {
+					while (
+						winStart < winEnd &&
+						((rawBuf[winStart] ?? 0) & 0xc0) === 0x80
+					) {
+						winStart += 1;
+					}
+					while (winEnd > winStart && ((rawBuf[winEnd] ?? 0) & 0xc0) === 0x80) {
+						winEnd -= 1;
+					}
+					let snippetText = rawBuf.subarray(winStart, winEnd).toString("utf8");
+					if (Buffer.byteLength(snippetText, "utf8") > maxSnippetBytes) {
+						snippetText = sliceUtf8HeadTail(
+							snippetText,
+							maxSnippetBytes,
+							"\n...\n",
+							0.65,
+						);
+					}
+					const actualBlockBytes =
+						errBannerBytes + Buffer.byteLength(snippetText, "utf8");
+					if (snippetText.length > 0 && actualBlockBytes <= maxBlockBytes) {
+						const headYield = Math.floor(actualBlockBytes / 2);
+						const tailYield = actualBlockBytes - headYield;
+						const headBudget = Math.max(0, baseHead - headYield);
+						const tailBudget = Math.max(0, baseTail - tailYield);
+						let headEnd = Math.min(rawBuf.length, headBudget);
+						while (headEnd > 0 && ((rawBuf[headEnd] ?? 0) & 0xc0) === 0x80) {
+							headEnd -= 1;
+						}
+						let tailStart = Math.max(0, rawBuf.length - tailBudget);
+						while (
+							tailStart < rawBuf.length &&
+							((rawBuf[tailStart] ?? 0) & 0xc0) === 0x80
+						) {
+							tailStart += 1;
+						}
+						const headStr = rawBuf.subarray(0, headEnd).toString("utf8");
+						const tailStr = rawBuf.subarray(tailStart).toString("utf8");
+						const candidate = `${opts.headerLine}${SLICE_SEP}${headStr}${errBanner}${snippetText}${omitBanner}${tailStr}`;
+						if (Buffer.byteLength(candidate, "utf8") <= opts.budgetBytes) {
+							return candidate;
+						}
+					}
+				}
+			}
+		}
+	}
+
 	let digest = buildInlineDigest(
 		opts.rawText,
 		remainingBudget,
@@ -591,6 +725,7 @@ export function admitToolOutput(input: AdmitToolInput): AdmitToolOutput {
 			? { extraPatterns: input.extraAnchorPatterns }
 			: {}),
 		...(input.extraErrorRx ? { extraErrorRx: input.extraErrorRx } : {}),
+		...(input.errorByteRange ? { errorByteRange: input.errorByteRange } : {}),
 	});
 
 	return {
@@ -631,6 +766,7 @@ export interface AdmitMixedToolInput {
 	readonly flat?: boolean;
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly extraErrorRx?: RegExp;
+	readonly errorByteRange?: { readonly start: number; readonly end: number };
 	readonly skipDiskWrite?: boolean;
 }
 
@@ -1101,6 +1237,9 @@ export function admitMixedToolBlocks(
 						? { extraPatterns: input.extraAnchorPatterns }
 						: {}),
 					...(input.extraErrorRx ? { extraErrorRx: input.extraErrorRx } : {}),
+					...(input.errorByteRange && spillRunIndices.length === 1
+						? { errorByteRange: input.errorByteRange }
+						: {}),
 				});
 				replacementByRun.set(rIdx, view);
 			}

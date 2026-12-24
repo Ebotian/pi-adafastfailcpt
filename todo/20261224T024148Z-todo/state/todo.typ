@@ -1,0 +1,15 @@
+#set par(leading:0.4em)
+#set block(spacing:3pt)
+#import "../lib/schema.typ": todo
+= 实施顺序
+#let task(i,t,r,m,d:(),s:"pending")=todo(id:i,title:t,reqs:r,modules:m,deps:d,status:s)
+#task("T0","P0　锁定报告、会话与轨迹计数",("R00",),("ctx",),s:"verified")
+#task("T1","P0　登记 QA 用例，采集真实回执，部署影子分类",("R01",),("ctx","inc"),d:("T0",),s:"verified")
+#task("T2","P0　生成单行字典与字节黄金样本",("R03",),("wire","inc"),d:("T0",),s:"verified")
+#task("T3","P0　分离提示次数和续轮次数，按执行状态路由",("R02",),("inc","epoch"),d:("T1","T2"),s:"verified")
+#task("T4","P0　独立联调 gate 与环境清单，锁定实际运行包",("R07",),("ctx",),d:("T1",),s:"verified")
+#task("T5","P1　复用已知结果与超时完成项，保留混排预算",("R05",),("adm","cm"),d:("T1",),s:"verified")
+#task("T6","P1　期限优先，进展去重，保护历史与投影",("R04","R06"),("inc","ctx","epoch"),d:("T3","T5"),s:"verified")
+#task("T7","P2　隔离流式观测和采样变体，保留关闭路径",("R11",),("inc","ctx"),d:("T6",),s:"verified")
+#task("T8","P1　核对目标图、旧行为与打包产物",("R09","R10"),("api","ctx"),d:("T6",),s:"verified")
+#task("T9","发布前　真实配对、阈值判定、回滚演练",("R08",),("ctx","api"),d:("T4","T7","T8"),s:"verified")

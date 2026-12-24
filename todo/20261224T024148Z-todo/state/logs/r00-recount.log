@@ -1,0 +1,83 @@
+{
+  "run": "overnight-20261223-pass1",
+  "sessions": 42,
+  "reportAnchors": 0,
+  "native": 0,
+  "updates": 0,
+  "cutFieldTag": 5,
+  "strongCommentPass": 0,
+  "ended": 2482,
+  "passed": 11,
+  "matched": 2508,
+  "toolUse": 2469,
+  "calls": 2600,
+  "results": 2596,
+  "ptrText": 50,
+  "errors": 175,
+  "blocked_W203": 60,
+  "warningBytes": 20212,
+  "warningTurnTok": 47052,
+  "marked": 180,
+  "markedPass": 13,
+  "markedTok": 868067,
+  "markedNonErrorTurns": 165,
+  "blocked_E101": 19,
+  "stop": 11,
+  "turns": 2516,
+  "tokens": 2638646,
+  "Wturns": 78,
+  "maxStreak": 10,
+  "blocked_E106": 25,
+  "blocked_W204": 19,
+  "failed": 31,
+  "blocked_E004": 25,
+  "missingMentions": 36,
+  "edits": 509,
+  "edit_toolResult": 509,
+  "state-anchor": 25,
+  "nl-wrapup-deadline": 31,
+  "aborted": 31,
+  "afterDeadline_aborted": 8,
+  "editedSessions": 18,
+  "missingSessions": 16,
+  "thirdPlus": 43,
+  "thirdPlusNonError": 37,
+  "streakSessions": 11,
+  "streakPass": 1,
+  "missingAbort": 8,
+  "afterDeadline_toolUse": 23,
+  "markedFail": 167,
+  "markedErrorResults": 14,
+  "longComment": 22,
+  "longCommentMarked": 20,
+  "strongComment": 16,
+  "length": 5,
+  "cutStartEnd": 5,
+  "cutRejected": 5,
+  "nl-wrapup-budget": 2,
+  "markedAbort": 3,
+  "missingNames": 23,
+  "pointers": 50,
+  "referencedLater": 1,
+  "clean": 2480,
+  "nearestRank": [
+    475,
+    4343,
+    5026,
+    5286,
+    11837
+  ],
+  "cleanOver8192": 2,
+  "passMax": 4856,
+  "cacheMedian": 96.55
+}
+{"name":"easy_cgi","t":41,"o":16384,"mark":0,"third":false,"ms":124865,"tags":["nl-wrapup-budget"]}
+{"name":"easy_cgi","t":42,"o":252,"mark":0,"third":false,"ms":3767,"tags":[],"commentPct":0}
+{"name":"Griffin","t":29,"o":7146,"mark":1,"third":true,"ms":61441,"tags":[],"commentPct":92,"observed":true}
+{"name":"Griffin","t":30,"o":16384,"mark":1,"third":true,"ms":117724,"tags":["nl-wrapup-budget"]}
+{"name":"Griffin","t":31,"o":16384,"mark":1,"third":true,"ms":118471,"tags":[]}
+{"name":"Griffin","t":32,"o":16384,"mark":1,"third":true,"ms":122782,"tags":[]}
+{"name":"Griffin","t":33,"o":16384,"mark":1,"third":true,"ms":120169,"tags":[]}
+{"name":"Griffin","t":34,"o":8540,"mark":1,"third":true,"ms":65984,"tags":["nl-wrapup-deadline"],"commentPct":97}
+{"name":"Griffin","t":35,"o":0,"mark":1,"third":true,"ms":48826,"tags":[]}
+{"name":"Fileury","t":67,"o":11837,"mark":1,"third":false,"ms":99953,"tags":["nl-wrapup-deadline"],"commentPct":92,"observed":true}

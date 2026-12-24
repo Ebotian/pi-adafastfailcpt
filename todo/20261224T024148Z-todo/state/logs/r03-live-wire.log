@@ -1,0 +1,2 @@
+{"tier":"live","case":"wire","samples":18,"metrics":{"wire_samples_verified":11,"max_template_bytes":73,"normal_turn_bytes":0,"truncated_hint_bytes":55,"final_projection_messages":6}}
+{"qa_ok":true,"tier":"live","case":"wire","ts":"20261224T033210Z","head":"30421aa60d1eb358fafd0921704d993dca718b3d","samples":18,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"wire_samples_verified":11,"max_template_bytes":73,"normal_turn_bytes":0,"truncated_hint_bytes":55,"final_projection_messages":6}}

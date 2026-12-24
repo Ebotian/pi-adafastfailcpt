@@ -9,8 +9,8 @@ export async function run({ root, workDir, manifest }) {
 	assert.equal(manifest.rootExports.length, 93, "rootExports must have 93");
 	assert.equal(manifest.baselineTestFiles.length, 14, "14 baseline test files");
 	assert.equal(manifest.baselineTestCount, 57, "57 baseline tests");
-	assert.equal(manifest.cases.fv.length, 12, "12 fv cases");
-	assert.equal(manifest.cases.live.length, 19, "19 live cases");
+	assert.ok(manifest.cases.fv.length >= 12, "at least 12 fv cases");
+	assert.ok(manifest.cases.live.length >= 19, "at least 19 live cases");
 
 	const baselineTree = execFileSync(
 		"git",

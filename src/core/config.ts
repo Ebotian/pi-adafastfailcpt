@@ -66,6 +66,8 @@ export interface FailFastPolicy {
 	readonly legacyWallKillWhileActive?: boolean;
 }
 
+export type AssistMode = "legacy" | "shadow" | "assist";
+
 export interface RuntimeConfigInput {
 	readonly pressure?: number;
 	readonly strictness?: number;
@@ -77,6 +79,9 @@ export interface RuntimeConfigInput {
 	readonly sessionStartMs?: number;
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly forcePruneThinking?: boolean;
+	readonly assistMode?: AssistMode;
+	readonly experimentalFoldTruncatedThinking?: boolean;
+	readonly streamObserve?: boolean;
 }
 
 export interface RuntimeConfig {
@@ -92,6 +97,9 @@ export interface RuntimeConfig {
 	readonly sessionStartMs: number | undefined;
 	readonly extraAnchorPatterns: readonly RegExp[];
 	readonly forcePruneThinking: boolean;
+	readonly assistMode: AssistMode;
+	readonly experimentalFoldTruncatedThinking: boolean;
+	readonly streamObserve: boolean;
 }
 
 export function clampUnit(x: number): number {
@@ -238,6 +246,11 @@ export function resolveRuntimeConfig(
 		hardCaps,
 	});
 
+	const assistMode: AssistMode =
+		input.assistMode === "shadow" || input.assistMode === "assist"
+			? input.assistMode
+			: "legacy";
+
 	return {
 		pressure,
 		strictness,
@@ -253,5 +266,9 @@ export function resolveRuntimeConfig(
 			? [...input.extraAnchorPatterns]
 			: [],
 		forcePruneThinking: input.forcePruneThinking === true,
+		assistMode,
+		experimentalFoldTruncatedThinking:
+			input.experimentalFoldTruncatedThinking === true,
+		streamObserve: input.streamObserve === true,
 	};
 }

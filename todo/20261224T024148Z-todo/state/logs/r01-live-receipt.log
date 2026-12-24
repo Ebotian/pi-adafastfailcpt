@@ -1,0 +1,2 @@
+{"tier":"live","case":"receipt","samples":11,"metrics":{"normal_exec_count":1,"truncated_exec_count":0,"matrix_cases_verified":9,"body_free_fixture_events":9}}
+{"qa_ok":true,"tier":"live","case":"receipt","ts":"20261224T033209Z","head":"30421aa60d1eb358fafd0921704d993dca718b3d","samples":11,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"normal_exec_count":1,"truncated_exec_count":0,"matrix_cases_verified":9,"body_free_fixture_events":9}}

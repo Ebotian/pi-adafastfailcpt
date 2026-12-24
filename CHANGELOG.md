@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- Added L0 single-line control-safe wire hint encoder (`src/core/hint.ts`: `encodeFields`, `fitHint`, `formatHint`, `HINT_MAX_BYTES = 128`, 11 fixed templates `<= 96 B`) with control-character and lone-surrogate rejection.
+- Added L1 truncation incident receipt/progress/action state machine (`src/estimators/incident.ts`: `matchBatch`, `classifyResult`, `resolveReceipt`, `updateProgress`, `chooseAction`, `stepIncident`) separating recovery hint emission from single extra continuation (`max_recoveries = 1`).
+- Added opt-in runtime modes and flags (`AssistMode = "legacy" | "shadow" | "assist"`, default `"legacy"`; `experimentalFoldTruncatedThinking = false`; `streamObserve = false`) plus opt-in `planFailedTurnEdit` for failed-turn history protection (skipping `forcePruneThinking`, signed/encrypted/protected thinking, and ambiguous IDs).
+- Added expanded formal verification (`qa/fv/{receipt,incident,wire,progress}.mjs`) and live acceptance cases (`qa/live/{receipt,incident,wire,progress,facts,projection2,adapter,paired,compat,observe}.mjs`) and traceability ledger under `todo/20261224T024148Z-todo/`.
+
+### Changed
+
+- Extended `admitToolOutput` and `admitMixedToolBlocks` (`src/engines/admission.ts`) with bounded mid-log UTF-8 snippet extraction around `errorByteRange` (`<= 384 B`) and single read-only `codemode` empty-result passthrough forwarding in `ctx_snr_plugin.ts`.
+- Extended `ctx_snr_plugin.ts` with non-exported `collectTurnFacts` (strict trailing standalone `reasoning_budget=0` check and Pi 1.10 empty `details: {}` cut-call recognition), branch `incident-state` persistence/restoration, and zero-raw-persistence streaming delta metrics (`message_update` under `streamObserve`).
+- Preserved byte-for-byte 0.3.0 model-visible parity in default `legacy` and `shadow` modes (`93` root exports, `0` runtime dependencies, strict 6-layer `14`-module / `178`-function AST DAG).
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

@@ -1,0 +1,2 @@
+{"tier":"live","case":"facts","samples":7,"metrics":{"mid_log_error_included":true,"png_preserved_exact":true,"passthrough_pos_ok":true,"passthrough_neg_blocked":3,"co_budget_ok":true}}
+{"qa_ok":true,"tier":"live","case":"facts","ts":"20261224T033210Z","head":"30421aa60d1eb358fafd0921704d993dca718b3d","samples":7,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"mid_log_error_included":true,"png_preserved_exact":true,"passthrough_pos_ok":true,"passthrough_neg_blocked":3,"co_budget_ok":true}}

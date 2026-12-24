@@ -16,6 +16,27 @@ import {
 	verifyExistingSpillReadable,
 } from "../core/spill.ts";
 import {
+	type BatchReceiptStatus,
+	type CallFact,
+	type IncidentState,
+	type IncidentStepResult,
+	type ResultFact,
+	type StreamObservation,
+	stepIncident,
+	type TurnFacts,
+} from "../estimators/incident.ts";
+
+export type {
+	BatchReceiptStatus,
+	CallFact,
+	IncidentState,
+	IncidentStepResult,
+	ResultFact,
+	StreamObservation,
+	TurnFacts,
+};
+
+import {
 	canPruneHistoryThinking,
 	computeDynamicBand,
 	type DynamicBand,
@@ -71,6 +92,7 @@ export type NlBudgetPhase = "ACTIVE" | "SOFT_CONCLUDE" | "HARD_STOP";
 export interface NlWrapupState {
 	readonly phase: NlBudgetPhase;
 	readonly incidentRecoveries: number;
+	readonly incident?: IncidentState;
 }
 
 export interface AssistantContentBlockLike {
@@ -192,6 +214,14 @@ export interface NlWrapupDecision {
 	readonly entries: readonly BoundaryCustomMessage[];
 	readonly continue: boolean;
 	readonly triggered: "none" | "budget" | "deadline";
+	readonly step?: IncidentStepResult;
+	readonly shadowStep?: IncidentStepResult;
+}
+
+export interface FailedTurnEditResult {
+	readonly targetId: string;
+	readonly edit: BoundaryContextEdit;
+	readonly reclaimedTok: number;
 }
 
 export interface TurnBoundaryPlan {
@@ -202,6 +232,7 @@ export interface TurnBoundaryPlan {
 	readonly wrapupDecision: NlWrapupDecision;
 	readonly draftEntries: readonly BoundaryDraftEntry[];
 	readonly continue: boolean;
+	readonly foldedFailedTurn?: boolean;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -938,24 +969,164 @@ export function evaluateNlWrapup(opts: {
 	readonly sessionStartMs?: number;
 	readonly wrapOffsetSec?: number;
 	readonly maxRecoveries?: number;
+	readonly assistMode?: "legacy" | "shadow" | "assist";
+	readonly turnFacts?: TurnFacts;
 }): NlWrapupDecision {
+	const mode = opts.assistMode ?? "legacy";
+	let shadowStep: IncidentStepResult | undefined;
+
+	if (mode === "shadow" || mode === "assist") {
+		const prevInc: IncidentState = opts.state.incident ?? {
+			phase: opts.state.phase,
+			truncStreak: opts.state.incidentRecoveries > 0 ? 1 : 0,
+			budgetHitStreak: 0,
+			extraContinueUsed: opts.state.incidentRecoveries > 0,
+			repeatHintEmitted: false,
+			duplicateFailureCount: 0,
+			lastFailure: null,
+			envEpoch: 0,
+			seenEventIds: [],
+			lastBranchId: "",
+		};
+		let facts = opts.turnFacts;
+		if (!facts) {
+			const calls: CallFact[] = [];
+			const results: ResultFact[] = [];
+			let hasTrustedBudget = false;
+			if (Array.isArray(opts.message.content)) {
+				for (let idx = 0; idx < opts.message.content.length; idx += 1) {
+					const b = opts.message.content[idx];
+					if (
+						b.type === "thinking" &&
+						typeof b.thinking === "string" &&
+						/(?:^|\n)reasoning_budget=0(?:;\s*action=conclude)?\s*$/.test(
+							b.thinking,
+						)
+					) {
+						hasTrustedBudget = true;
+					}
+					if (b.type === "toolCall") {
+						const toolName = typeof b.name === "string" ? b.name : "";
+						const id = typeof b.id === "string" && b.id ? b.id : `tc_${idx}`;
+						const args =
+							typeof b.arguments === "object" &&
+							b.arguments !== null &&
+							!Array.isArray(b.arguments)
+								? (b.arguments as Record<string, unknown>)
+								: null;
+						const hasArgs = args !== null && Object.keys(args).length > 0;
+						calls.push({
+							callId: id,
+							toolName,
+							hasArgs,
+							...(!hasArgs && TOOLS_REQUIRING_ARGS.has(toolName)
+								? {
+										missingRequiredKey:
+											toolName === "codemode"
+												? "code"
+												: toolName === "bash"
+													? "command"
+													: "path",
+									}
+								: {}),
+						});
+						if (opts.message.stopReason === "length") {
+							results.push({
+								callId: id,
+								toolName,
+								isError: true,
+								hostRejectedNotRun: true,
+								hostAlreadyReportedNotRun: false,
+							});
+						} else {
+							results.push({
+								callId: id,
+								toolName,
+								isError: false,
+								executed: true,
+							});
+						}
+					}
+				}
+			}
+			facts = {
+				sessionId: "standalone",
+				branchId: "main",
+				messageEntryId: `standalone_${opts.nowMs}_${prevInc.seenEventIds.length}`,
+				outcome: "stop",
+				stopReason: opts.message.stopReason ?? "stop",
+				trustedSource: true,
+				trustedBudgetHit: hasTrustedBudget,
+				willContinue: false,
+				externalContinue: false,
+				nowMs: opts.nowMs,
+				...(opts.sessionStartMs !== undefined
+					? { sessionStartMs: opts.sessionStartMs }
+					: {}),
+				...(opts.sessionDeadlineSec !== undefined
+					? { sessionDeadlineSec: opts.sessionDeadlineSec }
+					: {}),
+				calls,
+				results,
+			};
+		}
+		const step = stepIncident({ state: prevInc, facts });
+		if (mode === "assist") {
+			const nextEntries: BoundaryCustomMessage[] =
+				step.hint.text.length > 0
+					? [
+							{
+								type: "custom_message",
+								customType:
+									step.triggered === "deadline"
+										? "nl-wrapup-deadline"
+										: "nl-wrapup-budget",
+								content: step.hint.text,
+								display: false,
+							},
+						]
+					: [];
+			return {
+				state: {
+					phase: step.state.phase,
+					incidentRecoveries: step.state.extraContinueUsed ? 1 : 0,
+					incident: step.state,
+				},
+				entries: nextEntries,
+				continue: step.continueExtra || step.deadlineContinue,
+				triggered: step.triggered,
+				step,
+			};
+		}
+		shadowStep = step;
+	}
+
 	const wrapOffsetSec = opts.wrapOffsetSec ?? NL_WRAPUP_OFFSET_SEC;
 	const maxRecoveries = opts.maxRecoveries ?? NL_MAX_RECOVERIES_PER_INCIDENT;
 
 	if (opts.state.phase === "SOFT_CONCLUDE") {
 		return {
-			state: { ...opts.state, phase: "HARD_STOP" },
+			state: {
+				...opts.state,
+				phase: "HARD_STOP",
+				...(shadowStep ? { incident: shadowStep.state } : {}),
+			},
 			entries: [],
 			continue: false,
 			triggered: "none",
+			...(shadowStep ? { shadowStep } : {}),
 		};
 	}
 	if (opts.state.phase === "HARD_STOP") {
 		return {
-			state: opts.state,
+			state: {
+				...opts.state,
+				...(shadowStep ? { incident: shadowStep.state } : {}),
+			},
 			entries: [],
 			continue: false,
 			triggered: "none",
+			...(shadowStep ? { shadowStep } : {}),
 		};
 	}
 
@@ -981,7 +1152,11 @@ export function evaluateNlWrapup(opts: {
 					? NL_DEADLINE_CUE
 					: `session_time_remaining<=${Math.ceil(effectiveOffsetSec)}s; action=submit_best_result_and_conclude`;
 			return {
-				state: { ...opts.state, phase: "SOFT_CONCLUDE" },
+				state: {
+					...opts.state,
+					phase: "SOFT_CONCLUDE",
+					...(shadowStep ? { incident: shadowStep.state } : {}),
+				},
 				entries: [
 					{
 						type: "custom_message",
@@ -992,6 +1167,7 @@ export function evaluateNlWrapup(opts: {
 				],
 				continue: true,
 				triggered: "deadline",
+				...(shadowStep ? { shadowStep } : {}),
 			};
 		}
 	}
@@ -1004,6 +1180,7 @@ export function evaluateNlWrapup(opts: {
 				state: {
 					...opts.state,
 					incidentRecoveries: opts.state.incidentRecoveries + 1,
+					...(shadowStep ? { incident: shadowStep.state } : {}),
 				},
 				entries: [
 					{
@@ -1015,21 +1192,31 @@ export function evaluateNlWrapup(opts: {
 				],
 				continue: true,
 				triggered: "budget",
+				...(shadowStep ? { shadowStep } : {}),
 			};
 		}
 		return {
-			state: opts.state,
+			state: {
+				...opts.state,
+				...(shadowStep ? { incident: shadowStep.state } : {}),
+			},
 			entries: [],
 			continue: false,
 			triggered: "none",
+			...(shadowStep ? { shadowStep } : {}),
 		};
 	}
 
 	return {
-		state: { ...opts.state, incidentRecoveries: 0 },
+		state: {
+			...opts.state,
+			incidentRecoveries: 0,
+			...(shadowStep ? { incident: shadowStep.state } : {}),
+		},
 		entries: [],
 		continue: false,
 		triggered: "none",
+		...(shadowStep ? { shadowStep } : {}),
 	};
 }
 
@@ -1674,6 +1861,124 @@ export function selectEpochActions(opts: {
 	};
 }
 
+export function planFailedTurnEdit(opts: {
+	readonly enabled?: boolean;
+	readonly forcePruneThinking?: boolean;
+	readonly allowPruneThinking: boolean;
+	readonly entries: readonly ProjectedEntryLike[];
+	readonly messageEntryId?: string;
+	readonly message: AssistantMessageLike;
+	readonly receiptStatus?: BatchReceiptStatus | string;
+	readonly rhoHat: number;
+	readonly existingEditTargetIds?: ReadonlySet<string>;
+	readonly provenance?: string;
+}): FailedTurnEditResult | null {
+	if (
+		opts.enabled !== true ||
+		opts.forcePruneThinking === true ||
+		!opts.allowPruneThinking
+	) {
+		return null;
+	}
+	if (
+		opts.receiptStatus !== "skipped" ||
+		opts.message.stopReason !== "length"
+	) {
+		return null;
+	}
+	const targetId =
+		typeof opts.messageEntryId === "string" ? opts.messageEntryId.trim() : "";
+	if (!targetId || opts.existingEditTargetIds?.has(targetId)) {
+		return null;
+	}
+
+	let matchedCount = 0;
+	let matchedEntry: ProjectedEntryLike | null = null;
+	let activeProvenance = opts.provenance;
+	for (const entry of opts.entries) {
+		const srcType = entry.sourceEntry?.type;
+		if (srcType === "model_change") {
+			const p = [
+				typeof entry.sourceEntry.provider === "string"
+					? entry.sourceEntry.provider
+					: "",
+				typeof entry.sourceEntry.modelId === "string"
+					? entry.sourceEntry.modelId
+					: "",
+			]
+				.join(" ")
+				.trim();
+			if (p) activeProvenance = p;
+		}
+		if (entry.sourceEntry?.id === targetId) {
+			matchedCount += 1;
+			matchedEntry = entry;
+		}
+	}
+	if (matchedCount !== 1 || !matchedEntry) {
+		return null;
+	}
+
+	const primary = matchedEntry.messages[0];
+	if (primary?.role !== "assistant" || !Array.isArray(primary.content)) {
+		return null;
+	}
+	const msgProv = [
+		typeof primary.provider === "string" ? primary.provider : "",
+		typeof primary.api === "string" ? primary.api : "",
+		typeof primary.model === "string" ? primary.model : "",
+		typeof matchedEntry.sourceEntry.provider === "string"
+			? matchedEntry.sourceEntry.provider
+			: "",
+	]
+		.join(" ")
+		.trim();
+	const elig = eligibleHistory(
+		matchedEntry,
+		msgProv || activeProvenance,
+		opts.allowPruneThinking,
+		false,
+	);
+	if (!elig.canPruneThinking) {
+		return null;
+	}
+
+	const hasThink = primary.content.some((b) => b.type === "thinking");
+	if (!hasThink) {
+		return null;
+	}
+
+	const kept = primary.content
+		.filter((b) => b.type !== "thinking")
+		.map((b) => ({ ...b }));
+	if (kept.length === 0) {
+		return null;
+	}
+
+	const beforeTok = estimateMsgTokens(primary, opts.rhoHat).total;
+	const afterTok = estimateMsgTokens(
+		{
+			role: "assistant",
+			content: kept as unknown as readonly AssistantContentBlockLike[],
+		},
+		opts.rhoHat,
+	).total;
+	const reclaimedTok = beforeTok - afterTok;
+	if (reclaimedTok <= 0) {
+		return null;
+	}
+
+	return {
+		targetId,
+		edit: {
+			type: "context_edit",
+			targetId,
+			replacement: { content: kept },
+		},
+		reclaimedTok,
+	};
+}
+
 export function planTurnBoundary(opts: {
 	readonly entries: readonly ProjectedEntryLike[];
 	readonly message: AssistantMessageLike;
@@ -1697,6 +2002,10 @@ export function planTurnBoundary(opts: {
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly skipDiskWrite?: boolean;
 	readonly willContinue?: boolean;
+	readonly assistMode?: "legacy" | "shadow" | "assist";
+	readonly experimentalFoldTruncatedThinking?: boolean;
+	readonly turnFacts?: TurnFacts;
+	readonly messageEntryId?: string;
 }): TurnBoundaryPlan {
 	const baseTelemetry = opts.telemetryState ?? initTelemetryState();
 	const obs = observeTurnTelemetry(
@@ -1724,6 +2033,8 @@ export function planTurnBoundary(opts: {
 		...(opts.sessionStartMs !== undefined
 			? { sessionStartMs: opts.sessionStartMs }
 			: {}),
+		...(opts.assistMode ? { assistMode: opts.assistMode } : {}),
+		...(opts.turnFacts ? { turnFacts: opts.turnFacts } : {}),
 	});
 
 	const shouldRunEpoch = opts.willContinue === true || wrapupDecision.continue;
@@ -1763,12 +2074,37 @@ export function planTurnBoundary(opts: {
 				skipReason: "turn_not_continuing" as const,
 			};
 
+	const existingEditIds = new Set(compactionPlan.edits.map((e) => e.targetId));
+	const failedTurnEdit = planFailedTurnEdit({
+		enabled:
+			opts.assistMode === "assist" &&
+			opts.experimentalFoldTruncatedThinking === true,
+		forcePruneThinking: opts.forcePruneThinking === true,
+		allowPruneThinking: obs.band.allowPruneThinking,
+		entries: opts.entries,
+		messageEntryId: opts.messageEntryId ?? opts.turnFacts?.messageEntryId,
+		message: opts.message,
+		receiptStatus: wrapupDecision.step?.receipt.status,
+		rhoHat: obs.band.state.rhoHat,
+		existingEditTargetIds: existingEditIds,
+		provenance: [
+			opts.model?.provider ?? "",
+			opts.model?.api ?? "",
+			opts.model?.id ?? "",
+		]
+			.join(" ")
+			.trim(),
+	});
+
 	const draftEntries: BoundaryDraftEntry[] = [];
 	if (compactionPlan.triggered) {
 		draftEntries.push(...compactionPlan.edits);
 		if (compactionPlan.stateAnchorEntry) {
 			draftEntries.push(compactionPlan.stateAnchorEntry);
 		}
+	}
+	if (failedTurnEdit) {
+		draftEntries.push(failedTurnEdit.edit);
 	}
 	if (wrapupDecision.entries.length > 0) {
 		draftEntries.push(...wrapupDecision.entries);
@@ -1786,5 +2122,6 @@ export function planTurnBoundary(opts: {
 		wrapupDecision,
 		draftEntries,
 		continue: wrapupDecision.continue,
+		...(failedTurnEdit ? { foldedFailedTurn: true } : {}),
 	};
 }

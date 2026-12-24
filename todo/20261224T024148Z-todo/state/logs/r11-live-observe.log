@@ -1,0 +1,2 @@
+{"tier":"live","case":"observe","samples":4,"metrics":{"defaults_preserved":true,"deltas_observed":4,"raw_persisted":false,"auto_abort_without_capability":0}}
+{"qa_ok":true,"tier":"live","case":"observe","ts":"20261224T033416Z","head":"30421aa60d1eb358fafd0921704d993dca718b3d","samples":4,"tools":{"node":"v26.15.0","bun":"1.4.5","z3":"Z3 version 4.16.0 - 64 bit","typst":"typst 0.15.1 (9dfd3a08)"},"metrics":{"defaults_preserved":true,"deltas_observed":4,"raw_persisted":false,"auto_abort_without_capability":0}}

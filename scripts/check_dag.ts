@@ -24,7 +24,12 @@ const EXPECTED_RULES: Readonly<
 > = {
 	"src/core/config.ts": { rank: 0, allowedDeps: [] },
 	"src/core/entropy.ts": { rank: 0, allowedDeps: [] },
+	"src/core/hint.ts": { rank: 0, allowedDeps: [] },
 	"src/core/spill.ts": { rank: 0, allowedDeps: [] },
+	"src/estimators/incident.ts": {
+		rank: 1,
+		allowedDeps: ["src/core/hint.ts"],
+	},
 	"src/estimators/telemetry.ts": {
 		rank: 1,
 		allowedDeps: ["src/core/config.ts"],
@@ -46,6 +51,7 @@ const EXPECTED_RULES: Readonly<
 		allowedDeps: [
 			"src/core/entropy.ts",
 			"src/core/spill.ts",
+			"src/estimators/incident.ts",
 			"src/estimators/telemetry.ts",
 		],
 	},

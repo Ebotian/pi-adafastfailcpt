@@ -24,7 +24,7 @@ Zero runtime dependencies · pure `node:*` APIs · compatible with Node/jiti and
 pi install npm:pi-adafastfailcpt
 
 # Or directly from GitHub
-pi install git:github.com/Ebotian/pi-adafastfailcpt@v0.3.0
+pi install git:github.com/Ebotian/pi-adafastfailcpt@v0.4.0
 
 # Try once without modifying settings
 pi -e npm:pi-adafastfailcpt
