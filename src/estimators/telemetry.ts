@@ -16,8 +16,6 @@ export interface TelemetryState {
 	readonly rhoSamples: number;
 	readonly prefillMsPerTokHat: number;
 	readonly switchingCostFactor: number;
-	readonly prevPromptTok: number;
-	readonly accChars: number;
 	readonly epochCount: number;
 }
 
@@ -69,8 +67,6 @@ export function initTelemetryState(opts?: {
 		rhoSamples: 0,
 		prefillMsPerTokHat,
 		switchingCostFactor: 1.0,
-		prevPromptTok: 0,
-		accChars: 0,
 		epochCount: 0,
 	};
 }

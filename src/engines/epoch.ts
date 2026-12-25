@@ -1297,6 +1297,29 @@ function eligibleHistory(
 	return { canPruneThinking: false, canEvictTool: false };
 }
 
+function makeSkippedEpochResult(
+	epoch: number,
+	currentTok: number,
+	reclaimableTok: number,
+	skipReason: EpochSkipReason,
+): EpochSelectionResult {
+	return {
+		triggered: false,
+		epoch,
+		currentTok,
+		projectedTok: currentTok,
+		reclaimableTok,
+		reclaimedTok: 0,
+		edits: [],
+		stateAnchorEntry: null,
+		stateAnchor: null,
+		evictedToolIds: [],
+		strippedThinkIds: [],
+		compactedPtrs: [],
+		skipReason,
+	};
+}
+
 export function selectEpochActions(opts: {
 	readonly entries: readonly ProjectedEntryLike[];
 	readonly epoch: number;
@@ -1347,21 +1370,7 @@ export function selectEpochActions(opts: {
 		? (opts.reportedCtxTok as number)
 		: reconstructedTok;
 	if (currentTok < opts.band.triggerTok) {
-		return {
-			triggered: false,
-			epoch: opts.epoch,
-			currentTok,
-			projectedTok: currentTok,
-			reclaimableTok: 0,
-			reclaimedTok: 0,
-			edits: [],
-			stateAnchorEntry: null,
-			stateAnchor: null,
-			evictedToolIds: [],
-			strippedThinkIds: [],
-			compactedPtrs: [],
-			skipReason: "below_trigger",
-		};
+		return makeSkippedEpochResult(opts.epoch, currentTok, 0, "below_trigger");
 	}
 
 	// When rhoHat over-estimated history tokens relative to authoritative provider usage,
@@ -1649,21 +1658,12 @@ export function selectEpochActions(opts: {
 	const reclaimableTok = totalThinkReclaim + totalToolReclaim;
 
 	if (reclaimableTok < opts.band.minReclaimTok) {
-		return {
-			triggered: false,
-			epoch: opts.epoch,
+		return makeSkippedEpochResult(
+			opts.epoch,
 			currentTok,
-			projectedTok: currentTok,
 			reclaimableTok,
-			reclaimedTok: 0,
-			edits: [],
-			stateAnchorEntry: null,
-			stateAnchor: null,
-			evictedToolIds: [],
-			strippedThinkIds: [],
-			compactedPtrs: [],
-			skipReason: "insufficient_reclaimable",
-		};
+			"insufficient_reclaimable",
+		);
 	}
 
 	const edits: BoundaryContextEdit[] = [];
@@ -1788,9 +1788,6 @@ export function selectEpochActions(opts: {
 				...(opts.skipDiskWrite !== undefined
 					? { skipDiskWrite: opts.skipDiskWrite }
 					: {}),
-				...(opts.forcePruneThinking !== undefined
-					? { forcePruneThinking: opts.forcePruneThinking }
-					: {}),
 			});
 			if (built.status === "failed") {
 				continue;
@@ -1822,21 +1819,12 @@ export function selectEpochActions(opts: {
 
 	if (edits.length === 0) {
 		for (const f of createdFiles) removeSpillFile(f);
-		return {
-			triggered: false,
-			epoch: opts.epoch,
+		return makeSkippedEpochResult(
+			opts.epoch,
 			currentTok,
-			projectedTok: currentTok,
 			reclaimableTok,
-			reclaimedTok: 0,
-			edits: [],
-			stateAnchorEntry: null,
-			stateAnchor: null,
-			evictedToolIds: [],
-			strippedThinkIds: [],
-			compactedPtrs: [],
-			skipReason: "spill_failed",
-		};
+			"spill_failed",
+		);
 	}
 
 	const nextEpoch = opts.epoch + 1;
@@ -1864,21 +1852,12 @@ export function selectEpochActions(opts: {
 	const netReclaimedTok = rawEditsReclaimedTok - anchorTok;
 	if (netReclaimedTok <= 0 || netReclaimedTok < opts.band.minReclaimTok) {
 		for (const f of createdFiles) removeSpillFile(f);
-		return {
-			triggered: false,
-			epoch: opts.epoch,
+		return makeSkippedEpochResult(
+			opts.epoch,
 			currentTok,
-			projectedTok: currentTok,
 			reclaimableTok,
-			reclaimedTok: 0,
-			edits: [],
-			stateAnchorEntry: null,
-			stateAnchor: null,
-			evictedToolIds: [],
-			strippedThinkIds: [],
-			compactedPtrs: [],
-			skipReason: "insufficient_net_reclaim",
-		};
+			"insufficient_net_reclaim",
+		);
 	}
 
 	const projectedTok = Math.max(0, currentTok - netReclaimedTok);
@@ -1891,21 +1870,12 @@ export function selectEpochActions(opts: {
 			(projectedTok * opts.band.state.prefillMsPerTokHat) / 1000;
 		if (opts.remainingSec <= actualReprefillSec * 2.5) {
 			for (const f of createdFiles) removeSpillFile(f);
-			return {
-				triggered: false,
-				epoch: opts.epoch,
+			return makeSkippedEpochResult(
+				opts.epoch,
 				currentTok,
-				projectedTok: currentTok,
 				reclaimableTok,
-				reclaimedTok: 0,
-				edits: [],
-				stateAnchorEntry: null,
-				stateAnchor: null,
-				evictedToolIds: [],
-				strippedThinkIds: [],
-				compactedPtrs: [],
-				skipReason: "deadline_imminent",
-			};
+				"deadline_imminent",
+			);
 		}
 	}
 
@@ -2161,23 +2131,12 @@ export function planTurnBoundary(opts: {
 						? { forcePruneThinking: opts.forcePruneThinking }
 						: {}),
 				})
-			: {
-					triggered: false,
-					epoch: opts.epoch,
-					currentTok: opts.currentTok,
-					projectedTok: opts.currentTok,
-					reclaimableTok: 0,
-					reclaimedTok: 0,
-					edits: [],
-					stateAnchorEntry: null,
-					stateAnchor: null,
-					evictedToolIds: [],
-					strippedThinkIds: [],
-					compactedPtrs: [],
-					skipReason: (shouldRunEpoch
-						? "deadline_imminent"
-						: "turn_not_continuing") as EpochSkipReason,
-				};
+			: makeSkippedEpochResult(
+					opts.epoch,
+					opts.currentTok,
+					0,
+					shouldRunEpoch ? "deadline_imminent" : "turn_not_continuing",
+				);
 
 	const existingEditIds = new Set(compactionPlan.edits.map((e) => e.targetId));
 	const failedTurnEdit = planFailedTurnEdit({

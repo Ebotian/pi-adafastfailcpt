@@ -135,7 +135,6 @@ export interface CtxPluginState {
 	turnAddedTok: number;
 	turnStartUsageTok: number;
 	pendingDeltaChars: number;
-	accChars: number;
 	telemetryBaselineValid: boolean;
 	inTurn: boolean;
 	pendingInputForNextBoundary: boolean;
@@ -214,7 +213,6 @@ function invalidateProjection(
 	lastProjectionSigByState.delete(state);
 	state.telemetryBaselineValid = false;
 	state.pendingDeltaChars = 0;
-	state.accChars = 0;
 	if (opts?.clearTurnAdded !== false) {
 		state.turnAddedTok = 0;
 	}
@@ -1614,7 +1612,6 @@ export function handleTurnEnd(
 		plan.draftEntries.length === 0 &&
 		event.toolResults.length > 0;
 	state.pendingDeltaChars = cleanContinuation ? turnToolChars : 0;
-	state.accChars = state.pendingDeltaChars;
 	state.telemetryBaselineValid = cleanContinuation;
 	if (plan.compactionPlan.triggered) {
 		state.epoch = plan.compactionPlan.epoch;
@@ -1715,7 +1712,6 @@ export function ctxSnrPlugin(
 		turnAddedTok: 0,
 		turnStartUsageTok: 0,
 		pendingDeltaChars: 0,
-		accChars: 0,
 		telemetryBaselineValid: false,
 		inTurn: false,
 		pendingInputForNextBoundary: false,
