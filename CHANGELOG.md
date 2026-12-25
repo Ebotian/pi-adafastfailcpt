@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Unified monetary and wall-clock KV-cache switching cost (`effectiveKappa`) in `config.ts`, `telemetry.ts`, and `ctx_snr_plugin.ts` so zero-cost local models (`cost.input = 0`, e.g., `llama.cpp`) with observed steady KV-cache reuse and non-trivial prefill latency automatically lift `uHigh`/`triggerTok` and `targetLowTok` instead of remaining pinned at static `kappa = 0`.
+- Enforced relative `minReclaimRatio` (`[0.15, 0.30]`, scaling with `effectiveKappa`) in `selectEpochActions()` (`epoch.ts`) for non-emergency compactions while bypassing the ratio gate at emergency occupancy (`>= 0.90`).
+- Removed dead telemetry/plugin fields (`TelemetryState.prevPromptTok`, `TelemetryState.accChars`, `TelemetryState.switchingCostFactor`, `CtxPluginState.accChars`), eliminated duplicated band floor/cap math in `telemetry.ts`, and deduplicated skipped-epoch return literals in `epoch.ts`.
 - Classified plain `openai-completions` reasoning field-name `thinkingSignature` markers (`"reasoning_content"`, `"reasoning"`, `"reasoning_text"`) as unencrypted in `epoch.ts` (while strictly preserving cryptographic/opaque signatures and restricted providers), and pruned all eligible historical thinking blocks in a single cache-invalidation epoch instead of stopping early on partial `targetLowTok`.
 - Wired real post-compaction TTFT (`turn_start` -> first `message_update` token) into `updatePrefillCostEwma` with outlier bounds `[0.005, 25.0] ms/tok`, and added a prefill-ROI check in `planTurnBoundary` / `selectEpochActions` to skip non-emergency late compactions when `remainingSec <= actualReprefillSec * 2.5`.
 - Extended comment-spill line scanning in `ctx_snr_plugin.ts` (`countCodeCommentMetrics` + `message_update`) to split escaped `\n` / `\\n` segments inside string arguments across `codemode` and `bash`.

@@ -729,4 +729,211 @@ describe("overnight root-cause regressions (#1-#8)", () => {
 			"Same error twice. Change one input and check the result.",
 		);
 	});
+
+	test("#9 live local KV reuse lifts uHigh/triggerTok and minReclaimRatio gates low-yield non-emergency compactions", () => {
+		const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ada-rc9-"));
+		const origNow = Date.now;
+		try {
+			// Part A: ctxSnrPlugin end-to-end turn sequence on local zero-cost model (W=262,144, p=0.35)
+			const handlers = new Map<
+				string,
+				Array<(...args: unknown[]) => unknown>
+			>();
+			const branch: Array<Record<string, unknown>> = [];
+			const api: Parameters<typeof ctxSnrPlugin>[0] = {
+				on: (ev, fn) => {
+					const list = handlers.get(ev) ?? [];
+					list.push(fn as (...args: unknown[]) => unknown);
+					handlers.set(ev, list);
+				},
+				registerFlag: () => {},
+				getFlag: () => undefined,
+				appendEntry: (customType, data) => {
+					branch.push({ type: "custom", customType, data });
+				},
+			};
+			const localModel = {
+				provider: "llama.cpp",
+				api: "openai-completions",
+				id: "local-262k",
+				contextWindow: 262_144,
+				cost: { input: 0, cacheRead: 0 },
+			};
+			const state = ctxSnrPlugin(api, {
+				assistMode: "assist",
+				pressure: 0.35,
+				model: localModel,
+				spillDir: tmpDir,
+			});
+			const emit = (ev: string, payload: unknown = {}) => {
+				let last: unknown;
+				for (const fn of handlers.get(ev) ?? []) {
+					last = fn(payload, {
+						model: localModel,
+						sessionManager: {
+							getSessionId: () => "sess_rc9",
+							getBranch: () => branch,
+						},
+					});
+				}
+				return last;
+			};
+			emit("session_start", {});
+
+			// Turn 1: cold prompt prefill (cacheRead = 0) must not poison cacheHitRatioHat.
+			emit("turn_end", {
+				outcome: "completed",
+				messageEntryId: "m1",
+				toolResultEntryIds: [],
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					usage: { input: 5_000, cacheRead: 0, output: 100 },
+					content: [{ type: "text", text: "turn 1" }],
+				},
+				toolResults: [],
+				entries: [],
+				continue: false,
+				context: { contextEntries: [] },
+			});
+			expect(state.telemetryState?.cacheHitSamples ?? 0).toBe(0);
+
+			// Turn 2: steady high KV reuse (99%) lifts uHigh > 0.76 (triggerTok > 200K).
+			emit("turn_end", {
+				outcome: "completed",
+				messageEntryId: "m2",
+				toolResultEntryIds: [],
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					usage: { input: 100, cacheRead: 9_900, output: 100 },
+					content: [{ type: "text", text: "turn 2" }],
+				},
+				toolResults: [],
+				entries: [],
+				continue: false,
+				context: { contextEntries: [] },
+			});
+			expect(state.telemetryState?.cacheHitSamples).toBe(1);
+			expect(state.config.ctx.kappa).toBeGreaterThan(0.85);
+			expect(state.config.ctx.uHigh).toBeGreaterThan(0.76);
+			expect(
+				Math.round(state.config.ctx.uHigh * state.config.ctx.contextWindow),
+			).toBeGreaterThan(200_000);
+
+			// Self-inflicted post-compaction miss (awaitingReprefillMeasure=true, cacheRead=0)
+			// calibrates prefillMsPerTokHat without dragging down cacheHitRatioHat.
+			const prevHitHat = state.telemetryState?.cacheHitRatioHat ?? 0;
+			state.awaitingReprefillMeasure = true;
+			let fakeNow = 10_000;
+			Date.now = () => fakeNow;
+			emit("turn_start", {});
+			fakeNow = 126_000; // 116s TTFT for 100K uncached input = 1.16 ms/tok
+			emit("message_update", {
+				assistantMessageEvent: { type: "thinking_delta", delta: "ok" },
+			});
+			emit("turn_end", {
+				outcome: "completed",
+				messageEntryId: "m3",
+				toolResultEntryIds: [],
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					usage: { input: 100_000, cacheRead: 0, output: 100 },
+					content: [{ type: "text", text: "turn 3" }],
+				},
+				toolResults: [],
+				entries: [],
+				continue: false,
+				context: { contextEntries: [] },
+			});
+			expect(state.telemetryState?.cacheHitRatioHat).toBe(prevHitHat);
+			expect(state.telemetryState?.prefillMsPerTokHat).toBeGreaterThan(0.8);
+
+			// Part B: relative minReclaimRatio gate + >=90% emergency bypass
+			const cachedBand = computeDynamicBand(
+				initTelemetryState({ initialRho: 0.45, initialPrefillMsPerTok: 0.8 }),
+				localModel,
+				0.35,
+				false,
+				{ cacheHitRatio: 0.99 },
+			);
+			expect(cachedBand.triggerTok).toBeGreaterThan(200_000);
+			expect(cachedBand.minReclaimRatio).toBeGreaterThan(0.28);
+
+			// Low-yield history: ~35K reclaimable out of 205K (~17% < ~28.2%)
+			const lowYieldEntries: ProjectedEntryLike[] = [
+				...Array.from({ length: 14 }, (_, i) =>
+					makeEntry(`ly_${i}`, {
+						role: "toolResult",
+						toolCallId: `c_ly_${i}`,
+						toolName: "read",
+						content: [{ type: "text", text: "A".repeat(6_000) }],
+					}),
+				),
+				...Array.from({ length: 6 }, (_, i) =>
+					makeEntry(`pad_${i}`, {
+						role: "assistant",
+						provider: "llama.cpp",
+						content: [{ type: "text", text: "recent" }],
+					}),
+				),
+			];
+			const skippedLowYield = selectEpochActions({
+				entries: lowYieldEntries,
+				epoch: 0,
+				band: cachedBand,
+				reportedCtxTok: 205_000,
+				spillDir: tmpDir,
+				sessionId: "rc9_skip",
+			});
+			expect(skippedLowYield.triggered).toBe(false);
+			expect(skippedLowYield.skipReason).toBe("insufficient_reclaimable");
+
+			// Same ~35K reclaimable at >=90% emergency (238K / 262K) bypasses ratio gate and survives.
+			const emergencyBypass = selectEpochActions({
+				entries: lowYieldEntries,
+				epoch: 0,
+				band: cachedBand,
+				reportedCtxTok: 238_000,
+				spillDir: tmpDir,
+				sessionId: "rc9_emerg",
+			});
+			expect(emergencyBypass.triggered).toBe(true);
+
+			// High-yield history (~72K reclaimable out of 205K, ~35% >= 28.2%) compacts normally.
+			const highYieldEntries: ProjectedEntryLike[] = [
+				...Array.from({ length: 28 }, (_, i) =>
+					makeEntry(`hy_${i}`, {
+						role: "toolResult",
+						toolCallId: `c_hy_${i}`,
+						toolName: "read",
+						content: [{ type: "text", text: "B".repeat(6_000) }],
+					}),
+				),
+				...Array.from({ length: 6 }, (_, i) =>
+					makeEntry(`hpad_${i}`, {
+						role: "assistant",
+						provider: "llama.cpp",
+						content: [{ type: "text", text: "recent" }],
+					}),
+				),
+			];
+			const triggeredHighYield = selectEpochActions({
+				entries: highYieldEntries,
+				epoch: 0,
+				band: cachedBand,
+				reportedCtxTok: 205_000,
+				spillDir: tmpDir,
+				sessionId: "rc9_ok",
+			});
+			expect(triggeredHighYield.triggered).toBe(true);
+			expect(triggeredHighYield.reclaimedTok).toBeGreaterThanOrEqual(
+				Math.round(205_000 * cachedBand.minReclaimRatio),
+			);
+		} finally {
+			Date.now = origNow;
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

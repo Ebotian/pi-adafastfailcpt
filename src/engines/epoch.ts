@@ -1372,6 +1372,19 @@ export function selectEpochActions(opts: {
 	if (currentTok < opts.band.triggerTok) {
 		return makeSkippedEpochResult(opts.epoch, currentTok, 0, "below_trigger");
 	}
+	const isEmergency =
+		opts.emergencyOverflow === true ||
+		(policy.contextWindow > 0 && currentTok / policy.contextWindow >= 0.9);
+	const ratioMinReclaimTok =
+		!isEmergency &&
+		Number.isFinite(opts.band.minReclaimRatio) &&
+		opts.band.minReclaimRatio > 0
+			? Math.round(currentTok * opts.band.minReclaimRatio)
+			: 0;
+	const effectiveMinReclaimTok = Math.max(
+		opts.band.minReclaimTok,
+		ratioMinReclaimTok,
+	);
 
 	// When rhoHat over-estimated history tokens relative to authoritative provider usage,
 	// down-calibrate per-entry reclaim accounting by currentTok / reconstructedTok.
@@ -1657,7 +1670,7 @@ export function selectEpochActions(opts: {
 	const totalToolReclaim = toolCandidates.reduce((s, c) => s + c.reclaimTok, 0);
 	const reclaimableTok = totalThinkReclaim + totalToolReclaim;
 
-	if (reclaimableTok < opts.band.minReclaimTok) {
+	if (reclaimableTok < effectiveMinReclaimTok) {
 		return makeSkippedEpochResult(
 			opts.epoch,
 			currentTok,
@@ -1690,7 +1703,7 @@ export function selectEpochActions(opts: {
 		if (
 			currentTok - rawEditsReclaimedTok + STATE_ANCHOR_MAX_TOK <=
 				opts.band.targetLowTok &&
-			rawEditsReclaimedTok - STATE_ANCHOR_MAX_TOK >= opts.band.minReclaimTok
+			rawEditsReclaimedTok - STATE_ANCHOR_MAX_TOK >= effectiveMinReclaimTok
 		) {
 			break;
 		}
@@ -1850,7 +1863,7 @@ export function selectEpochActions(opts: {
 	};
 	const anchorTok = Math.ceil(stateAnchorEntry.content.length * estRho);
 	const netReclaimedTok = rawEditsReclaimedTok - anchorTok;
-	if (netReclaimedTok <= 0 || netReclaimedTok < opts.band.minReclaimTok) {
+	if (netReclaimedTok <= 0 || netReclaimedTok < effectiveMinReclaimTok) {
 		for (const f of createdFiles) removeSpillFile(f);
 		return makeSkippedEpochResult(
 			opts.epoch,
