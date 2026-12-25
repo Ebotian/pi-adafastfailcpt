@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	canPruneHistoryThinking,
+	computeDynamicBand,
 	initTelemetryState,
 	observeTurnTelemetry,
 	updateRhoEwma,
@@ -124,5 +125,95 @@ describe("think_compat", () => {
 				true,
 			),
 		).toBe(true);
+	});
+});
+
+describe("effective_kappa", () => {
+	test("lifts triggerTok and minReclaimRatio for zero-cost local models with live KV reuse while preserving static prior and priced kappa", () => {
+		const local262k = {
+			provider: "llama.cpp",
+			id: "local-262k",
+			contextWindow: 262_144,
+			cost: { input: 0, cacheRead: 0 },
+		};
+
+		// Unobserved default prior stays identical to static deriveCtxPolicy.
+		const unobserved = computeDynamicBand(
+			initTelemetryState(),
+			local262k,
+			0.35,
+		);
+		expect(unobserved.policy.kappa).toBe(0);
+		expect(unobserved.policy.uHigh).toBeCloseTo(0.674, 6);
+		expect(unobserved.triggerTok).toBe(176_685);
+		expect(unobserved.minReclaimRatio).toBe(0.15);
+
+		// Steady high KV reuse on slow local prefill (0.8 ms/tok and 1.3 ms/tok) lifts triggerTok and minReclaimRatio.
+		const cachedDefault = computeDynamicBand(
+			initTelemetryState({ initialPrefillMsPerTok: 0.8 }),
+			local262k,
+			0.35,
+			false,
+			{ cacheHitRatio: 0.99 },
+		);
+		expect(cachedDefault.policy.kappa).toBeGreaterThan(0.85);
+		expect(cachedDefault.policy.uHigh).toBeGreaterThan(0.76);
+		expect(cachedDefault.triggerTok).toBeGreaterThan(200_000);
+		expect(cachedDefault.minReclaimRatio).toBeGreaterThan(0.28);
+
+		const cachedSlowP0 = computeDynamicBand(
+			initTelemetryState({ initialPrefillMsPerTok: 1.3 }),
+			local262k,
+			0,
+			false,
+			{ cacheHitRatio: 0.99 },
+		);
+		expect(cachedSlowP0.policy.uHigh).toBeGreaterThan(0.82);
+		expect(cachedSlowP0.triggerTok).toBeGreaterThan(215_000);
+
+		// Zero cache hits keep local zero-cost model at static prior.
+		const noCache = computeDynamicBand(
+			initTelemetryState({ initialPrefillMsPerTok: 1.3 }),
+			local262k,
+			0.35,
+			false,
+			{ cacheHitRatio: 0 },
+		);
+		expect(noCache.policy.kappa).toBe(0);
+		expect(noCache.policy.uHigh).toBeCloseTo(0.674, 6);
+		expect(noCache.minReclaimRatio).toBe(0.15);
+
+		// Ultra-fast prefill (0.02 ms/tok) produces smaller kappaTime and triggerTok than slow local GPU.
+		const fastPrefill = computeDynamicBand(
+			initTelemetryState({ initialPrefillMsPerTok: 0.02 }),
+			local262k,
+			0.35,
+			false,
+			{ cacheHitRatio: 0.99 },
+		);
+		expect(fastPrefill.policy.kappa).toBeLessThan(0.25);
+		expect(fastPrefill.triggerTok).toBeLessThan(cachedDefault.triggerTok);
+
+		// Paid cached API retains max(priceKappa, timeKappa).
+		const paidApi = {
+			provider: "deepseek",
+			id: "deepseek-chat",
+			contextWindow: 262_144,
+			cost: { input: 1, cacheRead: 0.02 },
+		};
+		const paidUnobserved = computeDynamicBand(
+			initTelemetryState(),
+			paidApi,
+			0.35,
+		);
+		expect(paidUnobserved.policy.kappa).toBeCloseTo(0.98, 6);
+		const paidZeroHit = computeDynamicBand(
+			initTelemetryState(),
+			paidApi,
+			0.35,
+			false,
+			{ cacheHitRatio: 0 },
+		);
+		expect(paidZeroHit.policy.kappa).toBeCloseTo(0.98, 6);
 	});
 });

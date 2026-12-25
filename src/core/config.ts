@@ -155,6 +155,7 @@ export function deriveCtxPolicy(input: {
 	readonly contextWindow?: number;
 	readonly cost?: ModelCostMetadata;
 	readonly pressure?: number;
+	readonly effectiveKappa?: number;
 }): CtxPolicy {
 	const W =
 		input.contextWindow !== undefined &&
@@ -168,10 +169,14 @@ export function deriveCtxPolicy(input: {
 	const cCacheReadRaw = input.cost?.cacheRead ?? 0;
 	const cCacheRead =
 		Number.isFinite(cCacheReadRaw) && cCacheReadRaw >= 0 ? cCacheReadRaw : 0;
-	const kappa =
+	const priceKappa =
 		!Number.isFinite(cInput) || cInput <= 0
 			? 0
 			: clampUnit(1 - cCacheRead / cInput);
+	const kappa =
+		input.effectiveKappa !== undefined && Number.isFinite(input.effectiveKappa)
+			? Math.max(priceKappa, clampUnit(input.effectiveKappa))
+			: priceKappa;
 
 	const rawUHigh =
 		0.65 + 0.16 * kappa * sigmoid(Math.log(W / W_REF)) - 0.16 * (p - 0.5);

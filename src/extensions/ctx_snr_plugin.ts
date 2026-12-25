@@ -1466,10 +1466,17 @@ export function handleTurnEnd(
 		? (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)
 		: 0;
 	const outputTok = usage?.output ?? 0;
-	const cacheHitRatio =
+	const rawCacheHitRatio =
 		promptTok > 0 && usage?.cacheRead !== undefined
 			? Math.min(1, Math.max(0, usage.cacheRead / promptTok))
 			: undefined;
+	// Ignore Turn-1 cold starts and post-compaction misses so steady-state KV reuse drives effective kappa.
+	const steadyCacheHitRatio =
+		rawCacheHitRatio === undefined ||
+		state.awaitingReprefillMeasure === true ||
+		(state.prevPromptTok === 0 && rawCacheHitRatio === 0)
+			? undefined
+			: rawCacheHitRatio;
 
 	const rhoForEst = state.telemetryState?.rhoHat ?? 0.42;
 	let turnToolChars = 0;
@@ -1509,7 +1516,7 @@ export function handleTurnEnd(
 		usage &&
 		(usage.input ?? 0) >= 4_000 &&
 		(state.awaitingReprefillMeasure === true ||
-			(cacheHitRatio !== undefined && cacheHitRatio < 0.5))
+			(rawCacheHitRatio !== undefined && rawCacheHitRatio < 0.5))
 			? usage.input
 			: undefined;
 	const reprefillMs =
@@ -1542,7 +1549,9 @@ export function handleTurnEnd(
 		...(reprefillTokens !== undefined && reprefillMs !== undefined
 			? { reprefillTokens, reprefillMs }
 			: {}),
-		...(cacheHitRatio !== undefined ? { cacheHitRatio } : {}),
+		...(steadyCacheHitRatio !== undefined
+			? { cacheHitRatio: steadyCacheHitRatio }
+			: {}),
 		nlState: state.nlState,
 		nowMs: Date.now(),
 		sessionStartMs: state.sessionStartMs,
@@ -1617,7 +1626,7 @@ export function handleTurnEnd(
 		state.epoch = plan.compactionPlan.epoch;
 	}
 	state.awaitingReprefillMeasure = plan.compactionPlan.triggered;
-	state.config = resolveRuntimeConfig({
+	const nextConfig = resolveRuntimeConfig({
 		pressure: state.config.pressure,
 		strictness: state.config.strictness,
 		...(model ? { model } : {}),
@@ -1636,6 +1645,7 @@ export function handleTurnEnd(
 		foldTruncatedThinking: state.config.foldTruncatedThinking,
 		streamObserve: state.config.streamObserve,
 	});
+	state.config = { ...nextConfig, ctx: plan.band.policy };
 
 	const draftEntries: readonly BoundaryDraftEntry[] = plan.draftEntries;
 	if (draftEntries.length === 0 && !plan.continue) {

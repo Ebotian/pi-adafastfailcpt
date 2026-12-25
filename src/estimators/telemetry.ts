@@ -4,6 +4,7 @@
 
 import {
 	type CtxPolicy,
+	clampUnit,
 	deriveCtxPolicy,
 	type HardCaps,
 	type ModelMetadataLike,
@@ -15,7 +16,8 @@ export interface TelemetryState {
 	readonly rhoHat: number;
 	readonly rhoSamples: number;
 	readonly prefillMsPerTokHat: number;
-	readonly switchingCostFactor: number;
+	readonly cacheHitRatioHat: number;
+	readonly cacheHitSamples: number;
 	readonly epochCount: number;
 }
 
@@ -36,6 +38,7 @@ export interface DynamicBand {
 	readonly triggerTok: number;
 	readonly targetLowTok: number;
 	readonly minReclaimTok: number;
+	readonly minReclaimRatio: number;
 	readonly allowPruneThinking: boolean;
 }
 
@@ -66,7 +69,8 @@ export function initTelemetryState(opts?: {
 		rhoHat,
 		rhoSamples: 0,
 		prefillMsPerTokHat,
-		switchingCostFactor: 1.0,
+		cacheHitRatioHat: 0,
+		cacheHitSamples: 0,
 		epochCount: 0,
 	};
 }
@@ -107,6 +111,9 @@ export function updateRhoEwma(
 
 const MIN_PREFILL_MS_PER_TOK = 0.005;
 const MAX_PREFILL_MS_PER_TOK = 25.0;
+const PREFILL_HALF_SAT_MS_PER_TOK = 0.1;
+const MIN_RECLAIM_RATIO_BASE = 0.15;
+const MIN_RECLAIM_RATIO_KAPPA_SPAN = 0.15;
 
 export function updatePrefillCostEwma(
 	state: TelemetryState,
@@ -116,6 +123,10 @@ export function updatePrefillCostEwma(
 	if (!obs) return state;
 	const a = Number.isFinite(alpha) ? Math.min(1, Math.max(0.01, alpha)) : 0.25;
 	let prefillMsPerTokHat = state.prefillMsPerTokHat;
+	let cacheHitRatioHat = state.cacheHitRatioHat;
+	let cacheHitSamples = state.cacheHitSamples;
+	let changed = false;
+
 	if (
 		obs.reprefillTokens !== undefined &&
 		obs.reprefillMs !== undefined &&
@@ -137,31 +148,38 @@ export function updatePrefillCostEwma(
 					(1 - a) * prefillMsPerTokHat + a * sample,
 				),
 			);
+			changed = true;
 		}
 	}
 
-	let switchingCostFactor = state.switchingCostFactor;
-	const speedFactor = Math.min(1.25, Math.max(0.85, prefillMsPerTokHat / 0.8));
 	if (obs.cacheHitRatio !== undefined && Number.isFinite(obs.cacheHitRatio)) {
-		const hit = Math.min(1, Math.max(0, obs.cacheHitRatio));
-		const cacheFactor = 0.9 + 0.35 * hit;
-		const target = Math.min(1.35, Math.max(0.75, speedFactor * cacheFactor));
-		switchingCostFactor = (1 - a) * switchingCostFactor + a * target;
-	} else if (
-		obs.reprefillTokens !== undefined &&
-		obs.reprefillMs !== undefined
-	) {
-		const target = Math.min(1.35, Math.max(0.75, speedFactor));
-		switchingCostFactor = (1 - a) * switchingCostFactor + a * target;
+		const hit = clampUnit(obs.cacheHitRatio);
+		const effAlpha =
+			cacheHitSamples < 4 ? Math.max(a, 1 / (cacheHitSamples + 1)) : a;
+		cacheHitRatioHat =
+			cacheHitSamples === 0
+				? hit
+				: (1 - effAlpha) * cacheHitRatioHat + effAlpha * hit;
+		cacheHitSamples += 1;
+		changed = true;
 	}
+
+	if (!changed) return state;
 
 	return {
 		...state,
 		prefillMsPerTokHat: Number(prefillMsPerTokHat.toFixed(6)),
-		switchingCostFactor: Number(
-			Math.min(1.35, Math.max(0.75, switchingCostFactor)).toFixed(6),
-		),
+		cacheHitRatioHat: Number(clampUnit(cacheHitRatioHat).toFixed(6)),
+		cacheHitSamples,
 	};
+}
+
+function computeWallClockKappa(state: TelemetryState): number {
+	if (state.cacheHitSamples <= 0) return 0;
+	const hit = clampUnit(state.cacheHitRatioHat);
+	const tau = Math.max(0, state.prefillMsPerTokHat);
+	if (hit <= 0 || tau <= 0) return 0;
+	return clampUnit(hit * (tau / (tau + PREFILL_HALF_SAT_MS_PER_TOK)));
 }
 
 export function canPruneHistoryThinking(
@@ -197,21 +215,20 @@ export function computeDynamicBand(
 	prefillObs?: PrefillCostObservation,
 ): DynamicBand {
 	const nextState = updatePrefillCostEwma(state, prefillObs);
+	const kappaTime = computeWallClockKappa(nextState);
 	const policy = deriveCtxPolicy({
 		...(model?.contextWindow !== undefined
 			? { contextWindow: model.contextWindow }
 			: {}),
 		...(model?.cost !== undefined ? { cost: model.cost } : {}),
 		pressure,
+		...(kappaTime > 0 ? { effectiveKappa: kappaTime } : {}),
 	});
-	const bandTokens = (policy.uHigh - policy.uLow) * policy.contextWindow;
-	const minFloor = Math.max(256, Math.min(12_000, bandTokens * 0.35));
-	const maxCap = Math.max(minFloor, Math.min(80_000, bandTokens * 0.6));
-	const minReclaimTok = Math.round(
-		Math.min(
-			maxCap,
-			Math.max(minFloor, policy.minReclaimTok * nextState.switchingCostFactor),
-		),
+	const minReclaimRatio = Number(
+		(
+			MIN_RECLAIM_RATIO_BASE +
+			MIN_RECLAIM_RATIO_KAPPA_SPAN * policy.kappa
+		).toFixed(4),
 	);
 	const allowPruneThinking = canPruneHistoryThinking(model, forcePruneThinking);
 	return {
@@ -219,7 +236,8 @@ export function computeDynamicBand(
 		policy,
 		triggerTok: Math.round(policy.uHigh * policy.contextWindow),
 		targetLowTok: Math.round(policy.uLow * policy.contextWindow),
-		minReclaimTok,
+		minReclaimTok: policy.minReclaimTok,
+		minReclaimRatio,
 		allowPruneThinking,
 	};
 }
