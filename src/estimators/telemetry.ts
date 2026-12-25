@@ -109,6 +109,9 @@ export function updateRhoEwma(
 	};
 }
 
+const MIN_PREFILL_MS_PER_TOK = 0.005;
+const MAX_PREFILL_MS_PER_TOK = 25.0;
+
 export function updatePrefillCostEwma(
 	state: TelemetryState,
 	obs?: PrefillCostObservation,
@@ -126,7 +129,19 @@ export function updatePrefillCostEwma(
 		obs.reprefillMs > 0
 	) {
 		const sample = obs.reprefillMs / obs.reprefillTokens;
-		prefillMsPerTokHat = (1 - a) * prefillMsPerTokHat + a * sample;
+		if (
+			Number.isFinite(sample) &&
+			sample >= MIN_PREFILL_MS_PER_TOK &&
+			sample <= MAX_PREFILL_MS_PER_TOK
+		) {
+			prefillMsPerTokHat = Math.min(
+				MAX_PREFILL_MS_PER_TOK,
+				Math.max(
+					MIN_PREFILL_MS_PER_TOK,
+					(1 - a) * prefillMsPerTokHat + a * sample,
+				),
+			);
+		}
 	}
 
 	let switchingCostFactor = state.switchingCostFactor;

@@ -434,7 +434,7 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 			"https://pip.pypa.io/en/stable/",
 		);
 
-		// Drop order: mentioned -> verified -> failed_cmds -> compacted_ptrs -> files_written down to 0.
+		// Drop order: mentioned -> excess compacted_ptrs -> excess failed_cmds -> excess verified -> compacted_ptrs -> failed_cmds -> verified_addrs_urls -> files_written down to 0.
 		const bigAnchor = pruneAnchorToCharLimit(
 			{
 				epoch: 2,
@@ -452,6 +452,42 @@ describe("hysteresis Epoch compaction and ACT-R utility eviction", () => {
 		expect(bigAnchor.failed_cmds).toEqual([]);
 		expect(bigAnchor.compacted_ptrs).toEqual([]);
 		expect(bigAnchor.files_written).toEqual([`/${"q".repeat(120)}.py`]);
+
+		// Balanced survival at realistic 747-char budget: 8 verbose ptrs must NOT wipe out verified URLs or failed commands.
+		const balancedAnchor = pruneAnchorToCharLimit(
+			{
+				epoch: 3,
+				files_written: ["/work/solve.py", "/work/flag.txt"],
+				verified_addrs_urls: [
+					"https://app.example.test/api/v1",
+					"0x401234",
+					"0x602080",
+					"0x7fff1000",
+				],
+				mentioned_addrs_urls: ["https://noise.example.test/extra"],
+				failed_cmds: [
+					"python3 attempt1.py",
+					"curl https://app.example.test/500",
+				],
+				compacted_ptrs: Array.from(
+					{ length: 8 },
+					(_, i) => `/var/spool/cm-out/sess_long_${i}_${"a".repeat(52)}.log`,
+				),
+			},
+			747,
+		);
+		expect(JSON.stringify(balancedAnchor).length).toBeLessThanOrEqual(747);
+		expect(balancedAnchor.mentioned_addrs_urls).toBeUndefined();
+		expect(balancedAnchor.verified_addrs_urls.length).toBeGreaterThanOrEqual(3);
+		expect(balancedAnchor.failed_cmds).toEqual([
+			"python3 attempt1.py",
+			"curl https://app.example.test/500",
+		]);
+		expect(balancedAnchor.compacted_ptrs.length).toBeGreaterThanOrEqual(2);
+		expect(balancedAnchor.files_written).toEqual([
+			"/work/solve.py",
+			"/work/flag.txt",
+		]);
 
 		const zeroed = pruneAnchorToCharLimit(
 			{

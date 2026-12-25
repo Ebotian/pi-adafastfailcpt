@@ -771,12 +771,18 @@ export function pruneAnchorToCharLimit(
 			if (anchor.mentioned_addrs_urls.length === 0) {
 				delete anchor.mentioned_addrs_urls;
 			}
-		} else if (anchor.verified_addrs_urls.length > 0) {
-			anchor.verified_addrs_urls.shift();
-		} else if (anchor.failed_cmds.length > 0) {
+		} else if (anchor.compacted_ptrs.length > 2) {
+			anchor.compacted_ptrs.shift();
+		} else if (anchor.failed_cmds.length > 3) {
 			anchor.failed_cmds.shift();
+		} else if (anchor.verified_addrs_urls.length > 4) {
+			anchor.verified_addrs_urls.shift();
 		} else if (anchor.compacted_ptrs.length > 0) {
 			anchor.compacted_ptrs.shift();
+		} else if (anchor.failed_cmds.length > 0) {
+			anchor.failed_cmds.shift();
+		} else if (anchor.verified_addrs_urls.length > 0) {
+			anchor.verified_addrs_urls.shift();
 		} else if (anchor.files_written.length > 0) {
 			anchor.files_written.shift();
 		} else {
@@ -1221,6 +1227,32 @@ export function evaluateNlWrapup(opts: {
 	};
 }
 
+// Field names attached to plain openai-completions reasoning text (not cryptographic signatures).
+const PLAIN_REASONING_FIELD_SIGNATURES = new Set([
+	"reasoning_content",
+	"reasoning",
+	"reasoning_text",
+]);
+
+function isProtectedThinkingBlock(b: AssistantContentBlockLike): boolean {
+	if (b.type === "redacted_thinking") return true;
+	if (b.type !== "thinking") return false;
+	if (
+		b.signature !== undefined ||
+		b.encrypted_content !== undefined ||
+		b.redacted === true
+	) {
+		return true;
+	}
+	if (b.thinkingSignature !== undefined) {
+		return !(
+			typeof b.thinkingSignature === "string" &&
+			PLAIN_REASONING_FIELD_SIGNATURES.has(b.thinkingSignature)
+		);
+	}
+	return false;
+}
+
 function eligibleHistory(
 	entry: ProjectedEntryLike,
 	provenance: string | undefined,
@@ -1245,15 +1277,9 @@ function eligibleHistory(
 		if (forcePruneThinking) {
 			return { canPruneThinking: true, canEvictTool: false };
 		}
-		// Never strip signed, encrypted, or redacted thinking blocks.
-		const hasProtectedBlock = primary.content.some(
-			(b) =>
-				b.type === "redacted_thinking" ||
-				(b.type === "thinking" &&
-					(b.thinkingSignature !== undefined ||
-						b.signature !== undefined ||
-						b.encrypted_content !== undefined ||
-						b.redacted === true)),
+		// Never strip cryptographically signed, encrypted, or redacted thinking blocks.
+		const hasProtectedBlock = primary.content.some((b) =>
+			isProtectedThinkingBlock(b),
 		);
 		if (hasProtectedBlock) {
 			return { canPruneThinking: false, canEvictTool: false };
@@ -1283,6 +1309,8 @@ export function selectEpochActions(opts: {
 	readonly extraAnchorPatterns?: readonly RegExp[];
 	readonly skipDiskWrite?: boolean;
 	readonly forcePruneThinking?: boolean;
+	readonly remainingSec?: number;
+	readonly emergencyOverflow?: boolean;
 }): EpochSelectionResult {
 	const rhoHat = opts.band.state.rhoHat;
 	const policy = opts.band.policy;
@@ -1645,14 +1673,9 @@ export function selectEpochActions(opts: {
 	const createdFiles: string[] = [];
 	let rawEditsReclaimedTok = 0;
 
+	// Prune all stale thinking blocks in one cache-invalidation epoch so later
+	// superseded thoughts are not re-prefilled after paying the prefix miss.
 	for (const tc of thinkCandidates) {
-		if (
-			currentTok - rawEditsReclaimedTok + STATE_ANCHOR_MAX_TOK <=
-				opts.band.targetLowTok &&
-			rawEditsReclaimedTok - STATE_ANCHOR_MAX_TOK >= opts.band.minReclaimTok
-		) {
-			break;
-		}
 		edits.push({
 			type: "context_edit",
 			targetId: tc.entryId,
@@ -1858,11 +1881,39 @@ export function selectEpochActions(opts: {
 		};
 	}
 
+	const projectedTok = Math.max(0, currentTok - netReclaimedTok);
+	if (
+		opts.remainingSec !== undefined &&
+		Number.isFinite(opts.remainingSec) &&
+		opts.emergencyOverflow !== true
+	) {
+		const actualReprefillSec =
+			(projectedTok * opts.band.state.prefillMsPerTokHat) / 1000;
+		if (opts.remainingSec <= actualReprefillSec * 2.5) {
+			for (const f of createdFiles) removeSpillFile(f);
+			return {
+				triggered: false,
+				epoch: opts.epoch,
+				currentTok,
+				projectedTok: currentTok,
+				reclaimableTok,
+				reclaimedTok: 0,
+				edits: [],
+				stateAnchorEntry: null,
+				stateAnchor: null,
+				evictedToolIds: [],
+				strippedThinkIds: [],
+				compactedPtrs: [],
+				skipReason: "deadline_imminent",
+			};
+		}
+	}
+
 	return {
 		triggered: true,
 		epoch: nextEpoch,
 		currentTok,
-		projectedTok: Math.max(0, currentTok - netReclaimedTok),
+		projectedTok,
 		reclaimableTok,
 		reclaimedTok: netReclaimedTok,
 		edits,
@@ -2004,6 +2055,8 @@ export function planTurnBoundary(opts: {
 	readonly telemetryState?: TelemetryState;
 	readonly deltaTok?: number;
 	readonly deltaChars?: number;
+	readonly reprefillTokens?: number;
+	readonly reprefillMs?: number;
 	readonly cacheHitRatio?: number;
 	readonly nlState?: NlWrapupState;
 	readonly nowMs?: number;
@@ -2028,6 +2081,12 @@ export function planTurnBoundary(opts: {
 			currentTok: opts.currentTok,
 			...(opts.deltaTok !== undefined ? { deltaTok: opts.deltaTok } : {}),
 			...(opts.deltaChars !== undefined ? { deltaChars: opts.deltaChars } : {}),
+			...(opts.reprefillTokens !== undefined
+				? { reprefillTokens: opts.reprefillTokens }
+				: {}),
+			...(opts.reprefillMs !== undefined
+				? { reprefillMs: opts.reprefillMs }
+				: {}),
 			...(opts.cacheHitRatio !== undefined
 				? { cacheHitRatio: opts.cacheHitRatio }
 				: {}),
@@ -2053,18 +2112,24 @@ export function planTurnBoundary(opts: {
 	});
 
 	let deadlineImminent = wrapupDecision.state.phase !== "ACTIVE";
+	let remainingSec: number | undefined;
 	if (
-		!deadlineImminent &&
 		opts.sessionDeadlineSec !== undefined &&
 		Number.isFinite(opts.sessionDeadlineSec) &&
 		opts.sessionDeadlineSec > 0 &&
 		opts.sessionStartMs !== undefined &&
 		Number.isFinite(opts.sessionStartMs)
 	) {
-		const remainingSec =
+		remainingSec =
 			opts.sessionDeadlineSec - (nowMs - opts.sessionStartMs) / 1000;
-		const guardWindowSec = Math.min(180, opts.sessionDeadlineSec * 0.25);
-		if (remainingSec <= guardWindowSec) {
+		const estPostTok = Math.min(opts.currentTok, obs.band.targetLowTok);
+		const estReprefillSec =
+			(estPostTok * obs.band.state.prefillMsPerTokHat) / 1000;
+		const guardWindowSec = Math.max(
+			Math.min(180, opts.sessionDeadlineSec * 0.25),
+			Math.min(opts.sessionDeadlineSec * 0.35, estReprefillSec * 2.5),
+		);
+		if (!deadlineImminent && remainingSec <= guardWindowSec) {
 			deadlineImminent = true;
 		}
 	}
@@ -2080,6 +2145,8 @@ export function planTurnBoundary(opts: {
 					epoch: opts.epoch,
 					band: obs.band,
 					reportedCtxTok: opts.currentTok,
+					...(remainingSec !== undefined ? { remainingSec } : {}),
+					emergencyOverflow,
 					...(opts.spillDir ? { spillDir: opts.spillDir } : {}),
 					...(opts.displayDir ? { displayDir: opts.displayDir } : {}),
 					...(opts.sessionId ? { sessionId: opts.sessionId } : {}),

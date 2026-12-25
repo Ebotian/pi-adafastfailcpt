@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Classified plain `openai-completions` reasoning field-name `thinkingSignature` markers (`"reasoning_content"`, `"reasoning"`, `"reasoning_text"`) as unencrypted in `epoch.ts` (while strictly preserving cryptographic/opaque signatures and restricted providers), and pruned all eligible historical thinking blocks in a single cache-invalidation epoch instead of stopping early on partial `targetLowTok`.
+- Wired real post-compaction TTFT (`turn_start` -> first `message_update` token) into `updatePrefillCostEwma` with outlier bounds `[0.005, 25.0] ms/tok`, and added a prefill-ROI check in `planTurnBoundary` / `selectEpochActions` to skip non-emergency late compactions when `remainingSec <= actualReprefillSec * 2.5`.
+- Extended comment-spill line scanning in `ctx_snr_plugin.ts` (`countCodeCommentMetrics` + `message_update`) to split escaped `\n` / `\\n` segments inside string arguments across `codemode` and `bash`.
+- Separated `commentSpillHintEmitted` from `repeatHintEmitted` in `incident.ts` so `comment_spill` hints no longer mute subsequent identical-output loops, and blocked `highCommentSpill` turns from clearing `commentSpillHintEmitted` on changing outputs.
+- Rebalanced `pruneAnchorToCharLimit` in `epoch.ts` to shed `mentioned_addrs_urls` and excess `compacted_ptrs` before dropping `failed_cmds` or `verified_addrs_urls`.
+- Compacted `pi-adafastfailcpt:incident-state` payloads, reserved `1,024 B` out of the `12 KiB` cap for critical `SOFT_CONCLUDE` / `HARD_STOP` transitions, and cleared `lastIncidentStep` on `aborted` / `error` turns to prevent duplicate persistence.
+- Enforced `sessionDeadlineSec` expiry in `ctx_snr_plugin.ts` `tool_call` (blocking cleanly at `remainingSec <= 0` after wrap-up cue, terminating on repeat or `remainingSec <= -15`) and clamped late `bash` / `codemode` timeouts to remaining budget in `fail_fast_plugin.ts`.
+- Propagated inner `codemode` `"timed_out":true` and all-failed `details.calls` in `collectTurnFacts`, normalizing volatile timeout receipt fields so repeated silent timeouts cannot clear progress streaks as `trustedSuccess`.
+
+### Added
+
+- Declarative user plugin config support (`pi-adafastfailcpt.json`) and deferred degraded telemetry reporting to `session_start` in `fail_fast_plugin.ts` and `config.ts` (`foldTruncatedThinking`).
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed

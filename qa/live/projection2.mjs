@@ -176,13 +176,26 @@ export async function run({ root, workDir }) {
 	assert.equal(overnightChecked, 5);
 	samples += 5;
 
-	// 3. Matrix: default OFF, forcePruneThinking skips, signed/encrypted/redacted skips, eligible llama.cpp folds & invalidates telemetry.
+	// 3. Matrix: default OFF, forcePruneThinking skips, signed/encrypted/redacted skips, eligible llama.cpp (unsigned + plain reasoning_content) folds & invalidates telemetry.
 	const unsignedMsg = {
 		role: "assistant",
 		provider: "llama.cpp",
 		stopReason: "length",
 		content: [
 			{ type: "thinking", thinking: "T".repeat(3000) },
+			{ type: "toolCall", id: "c1", name: "codemode", arguments: {} },
+		],
+	};
+	const plainFieldMsg = {
+		role: "assistant",
+		provider: "llama.cpp",
+		stopReason: "length",
+		content: [
+			{
+				type: "thinking",
+				thinking: "T".repeat(3000),
+				thinkingSignature: "reasoning_content",
+			},
 			{ type: "toolCall", id: "c1", name: "codemode", arguments: {} },
 		],
 	};
@@ -194,7 +207,21 @@ export async function run({ root, workDir }) {
 			{
 				type: "thinking",
 				thinking: "T".repeat(3000),
-				thinkingSignature: "reasoning_content",
+				thinkingSignature: "EqoBCkYICRgCKkA_crypto_sig",
+			},
+			{ type: "toolCall", id: "c1", name: "codemode", arguments: {} },
+		],
+	};
+	const opaqueSignedMsg = {
+		role: "assistant",
+		provider: "llama.cpp",
+		stopReason: "length",
+		content: [
+			{
+				type: "thinking",
+				thinking: "T".repeat(3000),
+				thinkingSignature:
+					'{"field":"reasoning_content","reasoning_opaque":"sig_opaque_abc"}',
 			},
 			{ type: "toolCall", id: "c1", name: "codemode", arguments: {} },
 		],
@@ -260,10 +287,44 @@ export async function run({ root, workDir }) {
 			enabled: true,
 			allowPruneThinking: true,
 			entries: [
+				{
+					sourceEntry: { id: "e1", type: "message" },
+					messages: [opaqueSignedMsg],
+				},
+			],
+			messageEntryId: "e1",
+			message: opaqueSignedMsg,
+			receiptStatus: "skipped",
+			rhoHat: 0.42,
+		}),
+		null,
+	);
+	assert.equal(
+		epochMod.planFailedTurnEdit({
+			enabled: true,
+			allowPruneThinking: true,
+			entries: [
 				{ sourceEntry: { id: "e1", type: "message" }, messages: [encMsg] },
 			],
 			messageEntryId: "e1",
 			message: encMsg,
+			receiptStatus: "skipped",
+			rhoHat: 0.42,
+		}),
+		null,
+	);
+	assert.equal(
+		epochMod.planFailedTurnEdit({
+			enabled: true,
+			allowPruneThinking: false,
+			entries: [
+				{
+					sourceEntry: { id: "e1", type: "message" },
+					messages: [plainFieldMsg],
+				},
+			],
+			messageEntryId: "e1",
+			message: plainFieldMsg,
 			receiptStatus: "skipped",
 			rhoHat: 0.42,
 		}),
@@ -291,7 +352,7 @@ export async function run({ root, workDir }) {
 		}),
 		null,
 	);
-	// Eligible llama.cpp folds ONLY thinking & keeps toolCall.
+	// Eligible llama.cpp (unsigned & plain reasoning_content) folds ONLY thinking & keeps toolCall.
 	const okEdit = epochMod.planFailedTurnEdit({
 		enabled: true,
 		allowPruneThinking: true,
@@ -305,7 +366,23 @@ export async function run({ root, workDir }) {
 	});
 	assert.ok(okEdit && okEdit.edit.replacement.content.length === 1);
 	assert.equal(okEdit.edit.replacement.content[0].type, "toolCall");
-	samples += 6;
+	const okPlainEdit = epochMod.planFailedTurnEdit({
+		enabled: true,
+		allowPruneThinking: true,
+		entries: [
+			{
+				sourceEntry: { id: "e1", type: "message" },
+				messages: [plainFieldMsg],
+			},
+		],
+		messageEntryId: "e1",
+		message: plainFieldMsg,
+		receiptStatus: "skipped",
+		rhoHat: 0.42,
+	});
+	assert.ok(okPlainEdit && okPlainEdit.edit.replacement.content.length === 1);
+	assert.equal(okPlainEdit.edit.replacement.content[0].type, "toolCall");
+	samples += 9;
 
 	// 4. Branch switch, reload/restart, duplicate draft deduplication, and telemetry isolation.
 	const smTree = SessionManager.inMemory();

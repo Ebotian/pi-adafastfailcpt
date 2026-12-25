@@ -131,6 +131,7 @@ export interface IncidentState {
 	readonly budgetHitStreak: number;
 	readonly extraContinueUsed: boolean;
 	readonly repeatHintEmitted: boolean;
+	readonly commentSpillHintEmitted?: boolean;
 	readonly commentSpillStreak?: number;
 	readonly duplicateFailureCount: number;
 	readonly lastFailure: FailureFingerprint | null;
@@ -145,6 +146,7 @@ export interface ProgressUpdate {
 	readonly duplicateFailureCount: number;
 	readonly lastFailure: FailureFingerprint | null;
 	readonly repeatHintEmitted: boolean;
+	readonly commentSpillHintEmitted?: boolean;
 	readonly commentSpillStreak: number;
 	readonly repeatKind?: RepeatKind;
 	readonly hasNewFact: boolean;
@@ -172,6 +174,7 @@ export interface ActionChoice {
 	readonly hostAlreadyReportedNotRun: boolean;
 	readonly hostAlreadyGaveNextAction: boolean;
 	readonly nextRepeatHintEmitted: boolean;
+	readonly nextCommentSpillHintEmitted?: boolean;
 	readonly nextCommentSpillStreak: number;
 }
 
@@ -582,11 +585,20 @@ export function updateProgress(
 	const envChanged =
 		facts.envEpoch !== undefined && facts.envEpoch !== prev.envEpoch;
 
+	const prevCommentEmitted = prev.commentSpillHintEmitted === true;
 	const clearedBySuccess =
 		facts.trustedSuccess === true && facts.resultChanged === true;
 	const clearedByArtifact = facts.hasNewVerifiedArtifact === true;
 	const cleared = envChanged || clearedBySuccess || clearedByArtifact;
 	const hasNewFact = cleared || facts.hasNewVerifiedObservation === true;
+	// Do not reset comment-spill suppression on turns that are still spilling comments;
+	// only genuine clean or non-budget-hit turns clear comment-spill suppression.
+	const nextCommentEmitted =
+		facts.highCommentSpill === true
+			? prevCommentEmitted
+			: cleared || !facts.trustedBudgetHit
+				? false
+				: prevCommentEmitted;
 
 	if (cleared) {
 		return {
@@ -595,6 +607,7 @@ export function updateProgress(
 			duplicateFailureCount: 0,
 			lastFailure: null,
 			repeatHintEmitted: false,
+			commentSpillHintEmitted: nextCommentEmitted,
 			commentSpillStreak,
 			hasNewFact: true,
 			envEpoch: nextEnvEpoch,
@@ -628,6 +641,7 @@ export function updateProgress(
 			duplicateFailureCount: same ? prev.duplicateFailureCount + 1 : 1,
 			lastFailure: cur,
 			repeatHintEmitted: same ? prev.repeatHintEmitted : false,
+			commentSpillHintEmitted: nextCommentEmitted,
 			commentSpillStreak,
 			...(same ? { repeatKind: "error" as const } : {}),
 			hasNewFact,
@@ -643,6 +657,7 @@ export function updateProgress(
 			duplicateFailureCount: 0,
 			lastFailure: null,
 			repeatHintEmitted: false,
+			commentSpillHintEmitted: nextCommentEmitted,
 			commentSpillStreak,
 			hasNewFact,
 			envEpoch: nextEnvEpoch,
@@ -656,6 +671,7 @@ export function updateProgress(
 			duplicateFailureCount: Math.max(2, prev.duplicateFailureCount + 1),
 			lastFailure: null,
 			repeatHintEmitted: prev.repeatHintEmitted,
+			commentSpillHintEmitted: nextCommentEmitted,
 			commentSpillStreak,
 			repeatKind: "unchanged",
 			hasNewFact,
@@ -669,6 +685,7 @@ export function updateProgress(
 		duplicateFailureCount: prev.duplicateFailureCount,
 		lastFailure: prev.lastFailure,
 		repeatHintEmitted: prev.repeatHintEmitted,
+		commentSpillHintEmitted: nextCommentEmitted,
 		commentSpillStreak,
 		hasNewFact,
 		envEpoch: nextEnvEpoch,
@@ -702,6 +719,7 @@ export function chooseAction(input: {
 		hostAlreadyReportedNotRun: receipt.hostAlreadyReportedNotRun,
 		hostAlreadyGaveNextAction: receipt.hostAlreadyGaveNextAction,
 		nextRepeatHintEmitted: progress.repeatHintEmitted,
+		nextCommentSpillHintEmitted: progress.commentSpillHintEmitted === true,
 		nextCommentSpillStreak: progress.commentSpillStreak,
 	};
 
@@ -887,6 +905,7 @@ export function chooseAction(input: {
 	}
 
 	// 6. Repeated identical failure/output or comment-spill stagnation on 3rd+ consecutive budget hit.
+	// Use independent suppression flags so comment_spill never masks identical-output loops.
 	if (
 		progress.budgetHitStreak === 3 &&
 		progress.isDuplicateFailure &&
@@ -903,13 +922,13 @@ export function chooseAction(input: {
 	if (
 		progress.budgetHitStreak === 3 &&
 		progress.commentSpillStreak >= 2 &&
-		!progress.repeatHintEmitted
+		progress.commentSpillHintEmitted !== true
 	) {
 		return {
 			...base,
 			kind: "repeat_fail",
 			repeatKind: "comment_spill",
-			nextRepeatHintEmitted: true,
+			nextCommentSpillHintEmitted: true,
 			nextCommentSpillStreak: 0,
 		};
 	}
@@ -954,6 +973,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 			duplicateFailureCount: state.duplicateFailureCount,
 			lastFailure: state.lastFailure,
 			repeatHintEmitted: state.repeatHintEmitted,
+			commentSpillHintEmitted: state.commentSpillHintEmitted === true,
 			commentSpillStreak: state.commentSpillStreak ?? 0,
 			hasNewFact: false,
 			envEpoch: state.envEpoch,
@@ -979,6 +999,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 			hostAlreadyReportedNotRun: false,
 			hostAlreadyGaveNextAction: false,
 			nextRepeatHintEmitted: state.repeatHintEmitted,
+			nextCommentSpillHintEmitted: state.commentSpillHintEmitted === true,
 			nextCommentSpillStreak: state.commentSpillStreak ?? 0,
 		};
 		return {
@@ -1068,6 +1089,7 @@ export function stepIncident(input: IncidentStepInput): IncidentStepResult {
 		budgetHitStreak: progress.budgetHitStreak,
 		extraContinueUsed: state.extraContinueUsed || continueExtra,
 		repeatHintEmitted: action.nextRepeatHintEmitted,
+		commentSpillHintEmitted: action.nextCommentSpillHintEmitted === true,
 		commentSpillStreak: action.nextCommentSpillStreak,
 		duplicateFailureCount: progress.duplicateFailureCount,
 		lastFailure: progress.lastFailure,

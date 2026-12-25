@@ -204,6 +204,37 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const MIN_CLAMPED_TOOL_SEC = 5;
+
+function computeRemainingToolSec(
+	hardCaps: HardCaps,
+	sessionStartMs: number,
+	nowMs = Date.now(),
+): number | undefined {
+	const deadlineSec = hardCaps.sessionDeadlineSec;
+	if (
+		deadlineSec === undefined ||
+		!Number.isFinite(deadlineSec) ||
+		deadlineSec <= 0 ||
+		!Number.isFinite(sessionStartMs)
+	) {
+		return undefined;
+	}
+	const remSec = deadlineSec - (nowMs - sessionStartMs) / 1000;
+	const usableSec = Math.max(MIN_CLAMPED_TOOL_SEC, Math.ceil(remSec));
+	const minExplicitSec = Math.min(
+		hardCaps.maxBashSec ?? Infinity,
+		hardCaps.defaultBashSec ?? Infinity,
+		hardCaps.maxCodemodeMs !== undefined
+			? Math.ceil(hardCaps.maxCodemodeMs / 1000)
+			: Infinity,
+	);
+	if (usableSec < minExplicitSec || remSec <= 180) {
+		return usableSec;
+	}
+	return undefined;
+}
+
 export function handleCodemodeHooks(
 	pi: PiFailFastApiLike,
 	getConfig: (modelOverride?: ModelMetadataLike) => RuntimeConfig,
@@ -211,6 +242,7 @@ export function handleCodemodeHooks(
 	getContextMeta?: () => {
 		readonly sessionId?: string;
 		readonly turnIndex?: number;
+		readonly sessionStartMs?: number;
 	},
 ): void {
 	const codemodeTimeoutByCallId = timeoutMap ?? new Map<string, number>();
@@ -224,13 +256,24 @@ export function handleCodemodeHooks(
 		};
 		if (ev.parentToolCallId !== undefined) return undefined;
 		if (ev.toolName !== "codemode" || !ev.input) return undefined;
-		const maxMs = getConfig(ctx?.model).hardCaps.maxCodemodeMs;
+		const hardCaps = getConfig(ctx?.model).hardCaps;
+		const maxMs = hardCaps.maxCodemodeMs;
+		const meta = getContextMeta?.();
+		const remSec =
+			meta?.sessionStartMs !== undefined
+				? computeRemainingToolSec(hardCaps, meta.sessionStartMs)
+				: undefined;
+		const remMs = remSec !== undefined ? remSec * 1000 : undefined;
+		const effectiveMaxMs =
+			maxMs !== undefined && remMs !== undefined
+				? Math.min(maxMs, remMs)
+				: (maxMs ?? remMs);
 		if (typeof ev.input.code !== "string") {
 			return undefined;
 		}
 		let nextCode = ev.input.code;
-		if (maxMs !== undefined) {
-			const guard = guardCodemodeCall({ maxTimeoutMs: maxMs });
+		if (effectiveMaxMs !== undefined) {
+			const guard = guardCodemodeCall({ maxTimeoutMs: effectiveMaxMs });
 			nextCode = guard.patchScript(nextCode);
 			ev.input.code = nextCode;
 		}
@@ -415,6 +458,7 @@ export async function failFastPlugin(
 	registerFailFastFlags(pi, opts);
 
 	let currentTurnIndex = 0;
+	let sessionStartMs = opts.sessionStartMs ?? Date.now();
 	let activeCtx: PiFailFastContextLike | undefined;
 	let activeModel: ModelMetadataLike | undefined = opts.model;
 	let activeSessionId = `inst_${process.pid.toString(36)}_${randomBytes(4).toString("hex")}`;
@@ -521,6 +565,7 @@ export async function failFastPlugin(
 
 	pi.on("session_start", (_event, ctx) => {
 		currentTurnIndex = 0;
+		sessionStartMs = opts.sessionStartMs ?? Date.now();
 		activeCtx = ctx;
 		activeModel = ctx?.model ?? opts.model;
 		updateSessionId(ctx);
@@ -576,6 +621,7 @@ export async function failFastPlugin(
 	handleCodemodeHooks(pi, readConfig, codemodeTimeoutByCallId, () => ({
 		...(hasHostSessionId ? { sessionId: activeSessionId } : {}),
 		turnIndex: currentTurnIndex,
+		sessionStartMs,
 	}));
 
 	const piExports = await resolvePiBashExports(opts.piCodingAgent);
@@ -600,9 +646,28 @@ export async function failFastPlugin(
 		const wrappedOps = wrapBashOperations(dynamicBaseOps, {
 			getConfig: () => {
 				const cfg = readConfig();
+				const remSec = computeRemainingToolSec(cfg.hardCaps, sessionStartMs);
+				const hardCaps: HardCaps =
+					remSec !== undefined
+						? {
+								...cfg.hardCaps,
+								maxBashSec:
+									cfg.hardCaps.maxBashSec !== undefined
+										? Math.min(cfg.hardCaps.maxBashSec, remSec)
+										: remSec,
+								...(cfg.hardCaps.defaultBashSec !== undefined
+									? {
+											defaultBashSec: Math.min(
+												cfg.hardCaps.defaultBashSec,
+												remSec,
+											),
+										}
+									: {}),
+							}
+						: cfg.hardCaps;
 				return {
 					strictness: cfg.strictness,
-					hardCaps: cfg.hardCaps,
+					hardCaps,
 					...(cfg.spillDir ? { spillDir: cfg.spillDir } : {}),
 					...(cfg.displaySpillDir ? { displayDir: cfg.displaySpillDir } : {}),
 					flat: cfg.flat,

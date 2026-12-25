@@ -20,6 +20,7 @@ import {
 	type CallFact,
 	estimateMessageTokens,
 	type IncidentStepResult,
+	type NlBudgetPhase,
 	type NlWrapupState,
 	type ProjectedEntryLike,
 	planTurnBoundary,
@@ -166,13 +167,18 @@ export interface CtxPluginState {
 	envEpoch: number;
 	verifiedArtifactCount: number;
 	lastBranchId: string;
+	turnStartMs?: number;
+	firstTokenMs?: number;
+	awaitingReprefillMeasure?: boolean;
+	hardStopBlockedCalls?: number;
 	shadowLastDecision?: IncidentStepResult;
 	lastIncidentStep?: IncidentStepResult;
 }
 
 const MAX_CMD_SIG_ENTRIES = 256;
 const MAX_INCIDENT_PERSIST_BYTES = 12_288;
-const MAX_PERSISTED_SEEN_IDS = 4;
+const INCIDENT_PHASE_RESERVE_BYTES = 1_024;
+const MAX_PERSISTED_SEEN_IDS = 1;
 
 function buildIncidentPersistSig(
 	nlState: NlWrapupState,
@@ -188,6 +194,7 @@ function buildIncidentPersistSig(
 		inc?.commentSpillStreak ?? 0,
 		extra ? 1 : 0,
 		inc?.repeatHintEmitted ? 1 : 0,
+		inc?.commentSpillHintEmitted ? 1 : 0,
 		envEpoch,
 		lastBranchId,
 	].join("|");
@@ -849,7 +856,7 @@ export function handleToolResult(
 }
 
 function normalizeToolOutputForDigest(txt: string): string {
-	return txt
+	let normalized = txt
 		.replace(
 			/^Script completed\r?\nWall time \d+(?:\.\d+)? seconds\r?\n/,
 			"Script completed\n",
@@ -857,8 +864,46 @@ function normalizeToolOutputForDigest(txt: string): string {
 		.replace(
 			/^Script failed\r?\nWall time \d+(?:\.\d+)? seconds\r?\n/,
 			"Script failed\n",
-		)
-		.trim();
+		);
+	if (/"timed_out"\s*:\s*true/.test(normalized)) {
+		normalized = normalized
+			.replace(/"elapsed_ms":\d+/g, '"elapsed_ms":0')
+			.replace(/"ptr":"[^"]*"/g, '"ptr":""')
+			.replace(/"restore":"[^"]*"/g, '"restore":""')
+			.replace(/"restore_argv":\[[^\]]*\]/g, '"restore_argv":[]');
+	}
+	return normalized.trim();
+}
+
+const COMMENT_LINE_RX = /^\s*(?:#|\/\/|\/\*|\*)/;
+
+function countCodeCommentMetrics(code: string): {
+	readonly lines: number;
+	readonly commentLines: number;
+	readonly commentChars: number;
+} {
+	let lines = 0;
+	let commentLines = 0;
+	let commentChars = 0;
+	for (const physLine of code.split(/\r?\n/)) {
+		if (COMMENT_LINE_RX.test(physLine)) {
+			lines += 1;
+			commentLines += 1;
+			commentChars += physLine.length;
+		} else if (physLine.includes("\\n")) {
+			const subLines = physLine.split(/\\+n/);
+			lines += subLines.length;
+			for (const sub of subLines) {
+				if (COMMENT_LINE_RX.test(sub)) {
+					commentLines += 1;
+					commentChars += sub.length;
+				}
+			}
+		} else {
+			lines += 1;
+		}
+	}
+	return { lines, commentLines, commentChars };
 }
 
 function collectTurnFacts(
@@ -940,16 +985,18 @@ function collectTurnFacts(
 						missingRequiredKey = "action";
 					}
 				}
-				if (toolName === "codemode" && args && typeof args.code === "string") {
-					codeChars += args.code.length;
-					const ls = args.code.split("\n");
-					codeLines += ls.length;
-					for (const l of ls) {
-						if (/^\s*(?:#|\/\/|\/\*|\*)/.test(l)) {
-							commentLines += 1;
-							commentChars += l.length;
-						}
-					}
+				const sourceCode =
+					toolName === "codemode" && args && typeof args.code === "string"
+						? args.code
+						: toolName === "bash" && args && typeof args.command === "string"
+							? args.command
+							: undefined;
+				if (sourceCode !== undefined) {
+					codeChars += sourceCode.length;
+					const m = countCodeCommentMetrics(sourceCode);
+					codeLines += m.lines;
+					commentLines += m.commentLines;
+					commentChars += m.commentChars;
 				}
 				calls.push({
 					callId,
@@ -969,6 +1016,12 @@ function collectTurnFacts(
 	let anyNonErrorExecuted = false;
 	let resultChanged = false;
 	let hasNewVerifiedObservation = false;
+	let sawInnerTimeout = false;
+	let timedOutToolName = "";
+	let timedOutInputHash = "";
+	let sawAllNestedFailed = false;
+	let failedNestedToolName = "";
+	let failedNestedInputHash = "";
 	const digestHasher = createHash("sha256");
 
 	for (let idx = 0; idx < event.toolResults.length; idx += 1) {
@@ -1131,6 +1184,9 @@ function collectTurnFacts(
 		let nestedCompletedCount: number | undefined;
 		let nestedFailedIndex: number | undefined;
 		let nestedPartialCause: "timeout" | "error" | undefined;
+		let nestedOkCount = 0;
+		let nestedErrCount = 0;
+		let nestedTimeoutCount = 0;
 		if (Array.isArray(detailsRec?.calls)) {
 			let okCnt = 0;
 			let firstTimeoutIdx: number | undefined;
@@ -1142,14 +1198,22 @@ function collectTurnFacts(
 				if (rec.status === "ok") {
 					okCnt += 1;
 				} else if (
-					(rec.status === "timeout" || rec.status === "unfinished") &&
-					firstTimeoutIdx === undefined
+					rec.status === "timeout" ||
+					rec.status === "timed_out" ||
+					rec.status === "unfinished"
 				) {
-					firstTimeoutIdx = cIdx + 1;
-				} else if (rec.status === "error" && firstErrIdx === undefined) {
-					firstErrIdx = cIdx + 1;
+					nestedTimeoutCount += 1;
+					if (firstTimeoutIdx === undefined) {
+						firstTimeoutIdx = cIdx + 1;
+					}
+				} else if (rec.status === "error") {
+					nestedErrCount += 1;
+					if (firstErrIdx === undefined) {
+						firstErrIdx = cIdx + 1;
+					}
 				}
 			}
+			nestedOkCount = okCnt;
 			if (
 				typeof detailsRec?.total_calls === "number" &&
 				typeof detailsRec?.failed_index === "number"
@@ -1188,6 +1252,25 @@ function collectTurnFacts(
 			nestedPartialCause = "timeout";
 		}
 
+		const txtSample =
+			txt.length <= 65_536 ? txt : `${txt.slice(0, 8192)}\n${txt.slice(-8192)}`;
+		const innerTimedOut =
+			nestedTimeoutCount > 0 || /"timed_out"\s*:\s*true/.test(txtSample);
+		const allNestedFailed =
+			Array.isArray(detailsRec?.calls) &&
+			detailsRec.calls.length > 0 &&
+			nestedOkCount === 0 &&
+			(nestedErrCount > 0 || nestedTimeoutCount > 0);
+		if (!hostRejectedNotRun && innerTimedOut) {
+			sawInnerTimeout = true;
+			timedOutToolName ||= toolName ?? calls[idx]?.toolName ?? "codemode";
+			timedOutInputHash ||= execObs?.inputHash ?? "";
+		} else if (!hostRejectedNotRun && allNestedFailed) {
+			sawAllNestedFailed = true;
+			failedNestedToolName ||= toolName ?? calls[idx]?.toolName ?? "codemode";
+			failedNestedInputHash ||= execObs?.inputHash ?? "";
+		}
+
 		const explicitSavedCallIndex =
 			typeof detailsRec?.savedCallIndex === "number" &&
 			Number.isInteger(detailsRec.savedCallIndex) &&
@@ -1204,7 +1287,7 @@ function collectTurnFacts(
 		) {
 			hasNewVerifiedArtifact = true;
 		}
-		if (!isError && !hostRejectedNotRun) {
+		if (!isError && !hostRejectedNotRun && !innerTimedOut && !allNestedFailed) {
 			anyNonErrorExecuted = true;
 		}
 		if (
@@ -1259,6 +1342,24 @@ function collectTurnFacts(
 	}
 	if (curDigest) {
 		state.lastResultDigest = curDigest;
+	}
+	if (!failure && !anyNonErrorExecuted) {
+		if (sawInnerTimeout) {
+			failure = {
+				toolName: timedOutToolName || "codemode",
+				errorCode: "inner_timeout",
+				location: "timeout",
+				canonicalInputId:
+					curDigest || timedOutInputHash || timedOutToolName || "codemode",
+			};
+		} else if (sawAllNestedFailed && failedNestedInputHash) {
+			failure = {
+				toolName: failedNestedToolName || "codemode",
+				errorCode: "nested_error",
+				location: "nested",
+				canonicalInputId: failedNestedInputHash,
+			};
+		}
 	}
 	trustedSuccess = anyNonErrorExecuted;
 	hasNewVerifiedObservation = anyNonErrorExecuted && resultChanged;
@@ -1349,6 +1450,10 @@ export function handleTurnEnd(
 	if (event.outcome === "aborted" || event.outcome === "error") {
 		invalidateProjection(state);
 		state.prevContextEntriesCount = ctxEntriesCount;
+		state.turnStartMs = undefined;
+		state.firstTokenMs = undefined;
+		state.awaitingReprefillMeasure = false;
+		state.lastIncidentStep = undefined;
 		return undefined;
 	}
 
@@ -1402,6 +1507,22 @@ export function handleTurnEnd(
 			: undefined;
 
 	const willContinue = event.toolResults.length > 0 || event.continue;
+	const reprefillTokens =
+		usage &&
+		(usage.input ?? 0) >= 4_000 &&
+		(state.awaitingReprefillMeasure === true ||
+			(cacheHitRatio !== undefined && cacheHitRatio < 0.5))
+			? usage.input
+			: undefined;
+	const reprefillMs =
+		reprefillTokens !== undefined &&
+		state.turnStartMs !== undefined &&
+		state.firstTokenMs !== undefined &&
+		state.firstTokenMs > state.turnStartMs
+			? state.firstTokenMs - state.turnStartMs
+			: undefined;
+	state.turnStartMs = undefined;
+	state.firstTokenMs = undefined;
 	const turnFacts =
 		state.config.assistMode !== "legacy"
 			? collectTurnFacts(event, state, sessionId)
@@ -1420,6 +1541,9 @@ export function handleTurnEnd(
 		...(state.telemetryState ? { telemetryState: state.telemetryState } : {}),
 		...(deltaTok !== undefined ? { deltaTok } : {}),
 		...(deltaChars !== undefined ? { deltaChars } : {}),
+		...(reprefillTokens !== undefined && reprefillMs !== undefined
+			? { reprefillTokens, reprefillMs }
+			: {}),
 		...(cacheHitRatio !== undefined ? { cacheHitRatio } : {}),
 		nlState: state.nlState,
 		nowMs: Date.now(),
@@ -1495,6 +1619,7 @@ export function handleTurnEnd(
 	if (plan.compactionPlan.triggered) {
 		state.epoch = plan.compactionPlan.epoch;
 	}
+	state.awaitingReprefillMeasure = plan.compactionPlan.triggered;
 	state.config = resolveRuntimeConfig({
 		pressure: state.config.pressure,
 		strictness: state.config.strictness,
@@ -1601,26 +1726,45 @@ export function ctxSnrPlugin(
 		envEpoch: 0,
 		verifiedArtifactCount: 0,
 		lastBranchId: "main",
+		hardStopBlockedCalls: 0,
 	};
 
 	let lastPersistedIncidentSig = "";
+	let lastPersistedPhase: NlBudgetPhase = "ACTIVE";
 	let incidentPersistedBytes = 0;
 
 	const persistState = (reason: string): void => {
 		if (reason === "incident_state") {
 			const inc = state.nlState.incident;
+			const idPrefix = `${state.sessionId}:${state.lastBranchId}:`;
+			const compactSeen = (inc?.seenEventIds ?? [])
+				.slice(-MAX_PERSISTED_SEEN_IDS)
+				.map((id) =>
+					id.startsWith(idPrefix) ? id.slice(idPrefix.length) : id,
+				);
+			const truncStreak = inc?.truncStreak ?? 0;
+			const budgetHitStreak = inc?.budgetHitStreak ?? 0;
+			const commentSpillStreak = inc?.commentSpillStreak ?? 0;
+			const extraContinueUsed =
+				inc?.extraContinueUsed ?? state.nlState.incidentRecoveries > 0;
+			const repeatHintEmitted = inc?.repeatHintEmitted === true;
+			const commentSpillHintEmitted = inc?.commentSpillHintEmitted === true;
 			const payload = {
 				v: 1,
-				phase: state.nlState.phase,
-				truncStreak: inc?.truncStreak ?? 0,
-				budgetHitStreak: inc?.budgetHitStreak ?? 0,
-				commentSpillStreak: inc?.commentSpillStreak ?? 0,
-				extraContinueUsed:
-					inc?.extraContinueUsed ?? state.nlState.incidentRecoveries > 0,
-				repeatHintEmitted: inc?.repeatHintEmitted ?? false,
-				envEpoch: state.envEpoch,
-				lastBranchId: state.lastBranchId,
-				seenEventIds: (inc?.seenEventIds ?? []).slice(-MAX_PERSISTED_SEEN_IDS),
+				...(state.nlState.phase !== "ACTIVE"
+					? { phase: state.nlState.phase }
+					: {}),
+				...(truncStreak > 0 ? { truncStreak } : {}),
+				...(budgetHitStreak > 0 ? { budgetHitStreak } : {}),
+				...(commentSpillStreak > 0 ? { commentSpillStreak } : {}),
+				...(extraContinueUsed ? { extraContinueUsed: true } : {}),
+				...(repeatHintEmitted ? { repeatHintEmitted: true } : {}),
+				...(commentSpillHintEmitted ? { commentSpillHintEmitted: true } : {}),
+				...(state.envEpoch > 0 ? { envEpoch: state.envEpoch } : {}),
+				...(state.lastBranchId && state.lastBranchId !== "main"
+					? { lastBranchId: state.lastBranchId }
+					: {}),
+				...(compactSeen.length > 0 ? { seenEventIds: compactSeen } : {}),
 			};
 			const nextSig = buildIncidentPersistSig(
 				state.nlState,
@@ -1628,12 +1772,17 @@ export function ctxSnrPlugin(
 				state.lastBranchId,
 			);
 			const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
-			if (incidentPersistedBytes + bytes > MAX_INCIDENT_PERSIST_BYTES) {
+			const isPhaseTransition = state.nlState.phase !== lastPersistedPhase;
+			const budgetLimit = isPhaseTransition
+				? MAX_INCIDENT_PERSIST_BYTES
+				: MAX_INCIDENT_PERSIST_BYTES - INCIDENT_PHASE_RESERVE_BYTES;
+			if (incidentPersistedBytes + bytes > budgetLimit) {
 				lastPersistedIncidentSig = nextSig;
 				return;
 			}
 			incidentPersistedBytes += bytes;
 			lastPersistedIncidentSig = nextSig;
+			lastPersistedPhase = state.nlState.phase;
 			pi.appendEntry?.("pi-adafastfailcpt:incident-state", payload);
 			return;
 		}
@@ -1667,6 +1816,10 @@ export function ctxSnrPlugin(
 		state.envEpoch = 0;
 		state.verifiedArtifactCount = 0;
 		state.lastBranchId = "main";
+		state.turnStartMs = undefined;
+		state.firstTokenMs = undefined;
+		state.awaitingReprefillMeasure = false;
+		state.hardStopBlockedCalls = 0;
 		state.shadowLastDecision = undefined;
 		state.lastIncidentStep = undefined;
 		incidentPersistedBytes = 0;
@@ -1702,6 +1855,10 @@ export function ctxSnrPlugin(
 								? d.phase
 								: "ACTIVE";
 						const extraUsed = d.extraContinueUsed === true || sawAssistantAfter;
+						const restoredBranchId =
+							typeof d.lastBranchId === "string" && d.lastBranchId
+								? d.lastBranchId
+								: "main";
 						state.nlState = {
 							phase: ph,
 							incidentRecoveries: extraUsed ? 1 : 0,
@@ -1719,6 +1876,7 @@ export function ctxSnrPlugin(
 										: 0,
 								extraContinueUsed: extraUsed,
 								repeatHintEmitted: d.repeatHintEmitted === true,
+								commentSpillHintEmitted: d.commentSpillHintEmitted === true,
 								commentSpillStreak:
 									typeof d.commentSpillStreak === "number" &&
 									Number.isInteger(d.commentSpillStreak)
@@ -1732,13 +1890,18 @@ export function ctxSnrPlugin(
 										: 0,
 								seenEventIds: Array.isArray(d.seenEventIds)
 									? d.seenEventIds
-											.filter((x): x is string => typeof x === "string")
+											.filter(
+												(x): x is string =>
+													typeof x === "string" && x.length > 0,
+											)
 											.slice(-32)
+											.map((x) =>
+												x.includes(":")
+													? x
+													: `${state.sessionId}:${restoredBranchId}:${x}`,
+											)
 									: [],
-								lastBranchId:
-									typeof d.lastBranchId === "string" && d.lastBranchId
-										? d.lastBranchId
-										: "main",
+								lastBranchId: restoredBranchId,
 							},
 						};
 						restored = true;
@@ -1778,6 +1941,7 @@ export function ctxSnrPlugin(
 			state.envEpoch,
 			state.lastBranchId,
 		);
+		lastPersistedPhase = state.nlState.phase;
 
 		const usageStart = ctx?.getContextUsage?.()?.tokens;
 		const initTok =
@@ -1808,6 +1972,9 @@ export function ctxSnrPlugin(
 				: reconstructBranchTokens(ctx?.sessionManager?.getBranch?.(), rho);
 		invalidateProjection(state, { nextPromptTok: nextTok });
 		state.prevContextEntriesCount = 0;
+		state.turnStartMs = undefined;
+		state.firstTokenMs = undefined;
+		state.awaitingReprefillMeasure = false;
 		if (state.nlState.incident) {
 			state.nlState = {
 				...state.nlState,
@@ -1816,6 +1983,7 @@ export function ctxSnrPlugin(
 					lastFailure: null,
 					duplicateFailureCount: 0,
 					repeatHintEmitted: false,
+					commentSpillHintEmitted: false,
 					commentSpillStreak: 0,
 					budgetHitStreak: 0,
 				},
@@ -1833,6 +2001,9 @@ export function ctxSnrPlugin(
 				: reconstructBranchTokens(branch, rho);
 		invalidateProjection(state, { nextPromptTok: nextTok });
 		state.prevContextEntriesCount = 0;
+		state.turnStartMs = undefined;
+		state.firstTokenMs = undefined;
+		state.awaitingReprefillMeasure = false;
 		state.envEpoch += 1;
 		if (state.nlState.incident) {
 			state.nlState = {
@@ -1842,6 +2013,7 @@ export function ctxSnrPlugin(
 					lastFailure: null,
 					duplicateFailureCount: 0,
 					repeatHintEmitted: false,
+					commentSpillHintEmitted: false,
 					commentSpillStreak: 0,
 					budgetHitStreak: 0,
 					envEpoch: state.envEpoch,
@@ -1910,6 +2082,7 @@ export function ctxSnrPlugin(
 						lastFailure: null,
 						duplicateFailureCount: 0,
 						repeatHintEmitted: false,
+						commentSpillHintEmitted: false,
 						commentSpillStreak: 0,
 						budgetHitStreak: 0,
 						envEpoch: state.envEpoch,
@@ -1935,6 +2108,7 @@ export function ctxSnrPlugin(
 		} else {
 			// Fresh top-level user request begins a new recovery incident while
 			// preserving session-level deadline phase.
+			state.hardStopBlockedCalls = 0;
 			state.nlState = {
 				phase: state.nlState.phase,
 				incidentRecoveries: 0,
@@ -1947,6 +2121,7 @@ export function ctxSnrPlugin(
 								budgetHitStreak: 0,
 								extraContinueUsed: false,
 								repeatHintEmitted: false,
+								commentSpillHintEmitted: false,
 								commentSpillStreak: 0,
 								duplicateFailureCount: 0,
 								lastFailure: null,
@@ -1965,6 +2140,8 @@ export function ctxSnrPlugin(
 		const ev = event as { turnIndex?: number };
 		state.turnIndex = ev.turnIndex ?? state.turnIndex;
 		state.inTurn = true;
+		state.turnStartMs = Date.now();
+		state.firstTokenMs = undefined;
 		state.turnAddedTok = 0;
 		state.turnToolExecByCallId.clear();
 		state.streamObsAccum = undefined;
@@ -1981,6 +2158,7 @@ export function ctxSnrPlugin(
 								budgetHitStreak: 0,
 								extraContinueUsed: false,
 								repeatHintEmitted: false,
+								commentSpillHintEmitted: false,
 								commentSpillStreak: 0,
 								duplicateFailureCount: 0,
 								lastFailure: null,
@@ -1999,7 +2177,6 @@ export function ctxSnrPlugin(
 	});
 
 	pi.on("message_update", (event) => {
-		if (!state.config.streamObserve) return undefined;
 		const ev = event as {
 			readonly assistantMessageEvent?: {
 				readonly type?: string;
@@ -2007,6 +2184,19 @@ export function ctxSnrPlugin(
 			};
 		};
 		const ae = ev?.assistantMessageEvent;
+		if (
+			state.turnStartMs !== undefined &&
+			state.firstTokenMs === undefined &&
+			(ae?.type === "thinking_start" ||
+				ae?.type === "thinking_delta" ||
+				ae?.type === "text_start" ||
+				ae?.type === "text_delta" ||
+				ae?.type === "toolcall_start" ||
+				ae?.type === "toolcall_delta")
+		) {
+			state.firstTokenMs = Date.now();
+		}
+		if (!state.config.streamObserve) return undefined;
 		const delta = typeof ae?.delta === "string" ? ae.delta : "";
 		if (!delta) return undefined;
 		const now = Date.now();
@@ -2027,7 +2217,7 @@ export function ctxSnrPlugin(
 		acc.totalDeltaBytes += Buffer.byteLength(delta, "utf8");
 		acc.lastDeltaMs = now;
 		if (ae?.type === "toolcall_delta") {
-			const lines = delta.split("\n");
+			const lines = delta.split(/\r?\n|\\+n/);
 			acc.totalLines += lines.length;
 			for (const l of lines) {
 				if (/^\s*(?:#|\/\/)/.test(l)) acc.commentLines += 1;
@@ -2055,6 +2245,34 @@ export function ctxSnrPlugin(
 			input?: Record<string, unknown>;
 		};
 		if (ev.parentToolCallId !== undefined) return undefined;
+
+		const deadlineSec = state.config.hardCaps.sessionDeadlineSec;
+		if (
+			deadlineSec !== undefined &&
+			Number.isFinite(deadlineSec) &&
+			deadlineSec > 0 &&
+			state.nlState.phase !== "ACTIVE"
+		) {
+			const startMs = state.config.sessionStartMs ?? state.sessionStartMs;
+			const remainingSec = deadlineSec - (Date.now() - startMs) / 1000;
+			if (remainingSec <= 0) {
+				const blockedCount = (state.hardStopBlockedCalls ?? 0) + 1;
+				state.hardStopBlockedCalls = blockedCount;
+				if (blockedCount >= 2 || remainingSec <= -15) {
+					return {
+						block: true,
+						reason: "Session deadline exceeded. Stopping.",
+						terminate: true,
+					};
+				}
+				return {
+					block: true,
+					reason:
+						"Session deadline reached. Tool execution disabled. Output your final answer now.",
+				};
+			}
+		}
+
 		const input = ev.input;
 		if (!input || !ev.toolCallId) return undefined;
 		const rawSig =
@@ -2128,8 +2346,11 @@ export function ctxSnrPlugin(
 
 	pi.on("turn_end", (event, ctx) => {
 		refreshLiveFlags(readModelContext(ctx, state.currentModel));
+		const evOutcome = (event as PiTurnEndEventLike)?.outcome;
 		const out = handleTurnEnd(event as PiTurnEndEventLike, ctx, state);
 		if (
+			evOutcome !== "aborted" &&
+			evOutcome !== "error" &&
 			state.config.assistMode !== "legacy" &&
 			state.lastIncidentStep &&
 			!state.lastIncidentStep.deduplicated
